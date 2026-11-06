@@ -110,7 +110,9 @@ macro_rules! roi_common_tests {
             #[test]
             // Visiting the same region multiple times should
             // result in one aggregated region, even when it is called from
-            // the recursive regions in the v2 fixture.
+            // the recursive regions in the v2 fixture. The fixtures are
+            // assembly, so these counts are exact; the v2 tally is in
+            // test_bins/roi_validation/v2/repeated.S.
             fn repeated() {
                 let pd = roi_validation!($version, "repeated.riscv");
                 let mut rois = filter_global_roi(pd.rois);
@@ -120,11 +122,11 @@ macro_rules! roi_common_tests {
                     vec![
                         ("iterative loop", 15),
                         ("recursion-work", 5),
-                        ("recursive_region_1", 12),
-                        ("recursive_region_2", 636),
-                        ("recursive_region_3", 1260),
-                        ("recursive_region_4", 1884),
-                        ("recursive_region_5", 2508),
+                        ("recursive_region_1", 25),
+                        ("recursive_region_2", 64),
+                        ("recursive_region_3", 103),
+                        ("recursive_region_4", 142),
+                        ("recursive_region_5", 181),
                     ]
                 } else {
                     vec![("iterative loop", 10)]
