@@ -85,7 +85,9 @@ fn get_riscv_isa_target() -> riscv_isa::Target {
 }
 
 /// Holds a number of InstructionDecoders, to iter over the main binary, the .so files, etc
-#[derive(Debug)]
+///
+/// `Clone` is cheap: each decoder's image and decode table are `Arc`s.
+#[derive(Debug, Clone)]
 pub struct MultiDecoder {
     pub dec: Vec<InstructionDecoder>,
 }

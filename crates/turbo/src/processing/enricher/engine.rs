@@ -98,6 +98,13 @@ use super::vl_tracker::VlTracker;
 /// Held as a pair rather than two independent handles because their module
 /// ordering must stay aligned: `decoder.dec[i]` and resolver module `i` are
 /// the same module, and only building them in one loop guarantees it.
+///
+/// A live trace can map more objects after decoding started (`dlopen`, or
+/// libraries `ld.so` maps after the first metadata write). A `Modules` never
+/// changes; [`with_segments`](Self::with_segments) builds a new one with the
+/// new objects *appended*, so every module index and global function index
+/// already handed out stays valid, and enrichers switch over with
+/// [`Enricher::update_modules`].
 pub struct Modules {
     pub decoder: MultiDecoder,
     pub resolver: MultiResolver,
@@ -113,9 +120,44 @@ impl Modules {
     /// symbols were ever resolved and every shared-library address fell
     /// through to the "Global" catch-all bucket.
     pub fn from_metadata(metadata: &ElfMetadata) -> Result<Self> {
+        let (dec, resolvers) = Self::build(metadata.iterate_executable_segments());
+        Ok(Modules {
+            decoder: MultiDecoder { dec },
+            resolver: MultiResolver::new(resolvers),
+        })
+    }
+
+    /// This program image with `segments` appended as further modules. The
+    /// existing decoders and resolvers are shared, not rebuilt.
+    pub fn with_segments(&self, segments: Vec<(u64, Arc<[u8]>)>) -> Self {
+        let (more_dec, more_resolvers) = Self::build(segments);
+        let mut decoder = self.decoder.clone();
+        decoder.dec.extend(more_dec);
+        Modules {
+            decoder,
+            resolver: self.resolver.extended(more_resolvers),
+        }
+    }
+
+    /// Number of modules.
+    pub fn len(&self) -> usize {
+        self.decoder.dec.len()
+    }
+
+    /// Whether this holds no module at all (not even the main binary).
+    pub fn is_empty(&self) -> bool {
+        self.decoder.dec.is_empty()
+    }
+
+    fn build(
+        segments: Vec<(u64, Arc<[u8]>)>,
+    ) -> (
+        Vec<crate::processing::instruction_decoder::InstructionDecoder>,
+        Vec<ElfResolver>,
+    ) {
         let mut dec = Vec::new();
         let mut resolvers = Vec::new();
-        for (base_addr, data) in metadata.iterate_executable_segments() {
+        for (base_addr, data) in segments {
             match crate::processing::instruction_decoder::InstructionDecoder::new(base_addr, &data)
             {
                 Ok(d) => {
@@ -132,10 +174,7 @@ impl Modules {
                 Err(e) => log::warn!("Skipping invalid segment at 0x{:x}: {}", base_addr, e),
             }
         }
-        Ok(Modules {
-            decoder: MultiDecoder { dec },
-            resolver: MultiResolver::new(resolvers),
-        })
+        (dec, resolvers)
     }
 }
 
@@ -307,6 +346,31 @@ impl Enricher {
         Ok(Self::with_modules(Arc::new(Modules::from_metadata(
             metadata,
         )?)))
+    }
+
+    /// Switch to a newer program image: `modules` must be this enricher's
+    /// current one with further modules appended (see
+    /// [`Modules::with_segments`]).
+    ///
+    /// Nothing derived from the old image has to be thrown away. Per-module
+    /// caches are extended on the next window, and the block and memory-op
+    /// memos stay correct because the producer never lets a PC of an object
+    /// reach the trace before that object is in the map: no memo can have been
+    /// built while a module it needed was missing.
+    pub fn update_modules(&mut self, modules: Arc<Modules>) {
+        if Arc::ptr_eq(&self.modules, &modules) {
+            return;
+        }
+        debug_assert!(
+            modules.len() >= self.modules.len(),
+            "program image may only grow: {} -> {} modules",
+            self.modules.len(),
+            modules.len()
+        );
+        if let Some(sim) = self.cache_sim.as_mut() {
+            sim.update_modules(modules.clone());
+        }
+        self.modules = modules;
     }
 
     /// Create an Enricher over an already-built, shared program image.
@@ -666,11 +730,17 @@ impl Enricher {
         // QemuRunner construction, potentially after this Enricher was built, so
         // baking it in at `new()` time could fold a wrong VLEN into every
         // memoized aggregate).
-        if self.run_caches.len() != self.modules.decoder.dec.len() {
-            self.run_caches = (0..self.modules.decoder.dec.len())
-                .map(|_| super::run_cache::RunCache::new(vlen_bytes))
-                .collect();
+        //
+        // Modules only ever grow (see `update_modules`), so a later pass only
+        // has to add caches for the new ones: the existing caches, and the
+        // block cache, stay valid because no module index ever changes.
+        if self.run_caches.is_empty() {
             self.block_cache = super::block_cache::BlockCache::new(vlen_bytes);
+        }
+        let module_count = self.modules.len();
+        if self.run_caches.len() < module_count {
+            self.run_caches
+                .resize_with(module_count, || super::run_cache::RunCache::new(vlen_bytes));
         }
 
         Ok(LoopCtx {
@@ -1596,5 +1666,65 @@ mod roi_execution_memory_tests {
         Enricher::record_roi_end(&mut open, &mut builder, 7, 500);
 
         assert!(!builder.has_executions());
+    }
+
+    /// A grown program image must be interchangeable with the one it grew
+    /// from for everything already computed: same module indices, same global
+    /// function indices, the old modules shared rather than rebuilt -- and the
+    /// new module's PCs now resolvable.
+    #[test]
+    fn with_segments_appends_without_disturbing_existing_indices() {
+        let read = |rel: &str| -> Arc<[u8]> {
+            let path = format!("{}/../../test_bins/{rel}", env!("CARGO_MANIFEST_DIR"));
+            Arc::from(std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+        };
+        let main = read("flash/flash.riscv");
+        let lib = read("linker_flavours/libadd.so");
+        let lib_base = 0x7f00_0000_0000u64;
+
+        let (dec, res) = Modules::build(vec![(0, main.clone())]);
+        let before = Modules {
+            decoder: MultiDecoder { dec },
+            resolver: MultiResolver::new(res),
+        };
+        // A real function of the main binary, by global index.
+        let entry = elf::ElfBytes::<elf::endian::LittleEndian>::minimal_parse(&main)
+            .unwrap()
+            .ehdr
+            .e_entry;
+        let (name_before, global_index, _) = before
+            .resolver
+            .resolve_to_name_index_and_range(entry)
+            .map(|(n, i, r)| (n.to_string(), i, r))
+            .expect("the main binary's entry point resolves to a function");
+
+        // Any PC inside the library's executable range.
+        let lib_pc = |m: &Modules| {
+            (lib_base..lib_base + 0x10_0000)
+                .step_by(2)
+                .find(|&pc| m.resolver.module_for(pc).is_some())
+        };
+        assert_eq!(lib_pc(&before), None, "nothing maps the library yet");
+
+        let after = before.with_segments(vec![(lib_base, lib)]);
+
+        assert_eq!(after.len(), before.len() + 1);
+        for (i, (old, new)) in before
+            .decoder
+            .dec
+            .iter()
+            .zip(&after.decoder.dec)
+            .enumerate()
+        {
+            assert_eq!(format!("{old:?}"), format!("{new:?}"), "module {i} changed");
+        }
+        assert_eq!(
+            after.resolver.from_index(global_index).unwrap(),
+            name_before,
+            "a global function index handed out before the update must keep its meaning"
+        );
+        let pc = lib_pc(&after).expect("the library's code is resolvable after the update");
+        assert_eq!(after.resolver.module_for(pc), Some(before.len()));
+        assert_eq!(after.decoder.find_decoder_index_for(pc), Some(before.len()));
     }
 }

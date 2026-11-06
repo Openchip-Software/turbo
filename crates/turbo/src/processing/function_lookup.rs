@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use thiserror::Error;
@@ -1003,7 +1004,9 @@ impl ElfResolver {
 /// each local index, so a "global index" uniquely names one function in one
 /// module across the whole trace.
 pub struct MultiResolver {
-    resolvers: Vec<ElfResolver>,
+    /// `Arc` so [`extended`](Self::extended) can share the existing modules'
+    /// resolvers (symbol tables, DWARF line index) instead of rebuilding them.
+    resolvers: Vec<Arc<ElfResolver>>,
     /// Global-index offset for each resolver, aligned 1:1 with `resolvers`.
     offsets: Vec<usize>,
 }
@@ -1015,6 +1018,10 @@ impl MultiResolver {
     /// must build both from the same iteration to keep module indices
     /// aligned.
     pub fn new(resolvers: Vec<ElfResolver>) -> Self {
+        Self::from_shared(resolvers.into_iter().map(Arc::new).collect())
+    }
+
+    fn from_shared(resolvers: Vec<Arc<ElfResolver>>) -> Self {
         // nosemgrep: dos-unbounded-memory-allocation -- one entry per loaded module
         let mut offsets = Vec::with_capacity(resolvers.len());
         let mut acc = 0usize;
@@ -1023,6 +1030,18 @@ impl MultiResolver {
             acc += r.name_count();
         }
         Self { resolvers, offsets }
+    }
+
+    /// This resolver with `more` modules appended after the existing ones.
+    ///
+    /// Appending is what keeps the result interchangeable with `self` for
+    /// anything already computed against it: every existing module keeps its
+    /// index and its offset, so every global function index handed out so far
+    /// still names the same function.
+    pub fn extended(&self, more: Vec<ElfResolver>) -> Self {
+        let mut resolvers = self.resolvers.clone();
+        resolvers.extend(more.into_iter().map(Arc::new));
+        Self::from_shared(resolvers)
     }
 
     /// Number of modules (main binary + shared libs + VDSO).
