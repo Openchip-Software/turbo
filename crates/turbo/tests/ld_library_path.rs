@@ -68,3 +68,34 @@ fn ld_library_path_set_passes() {
         run.metadata().map(|m| m.libs)
     );
 }
+
+/// A *relative* `LD_LIBRARY_PATH` names a directory relative to the guest's
+/// working directory, which is not turbo's. The guest's loader finds
+/// `libs/libadd.so` from `--bin-work-dir`; turbo must decode that same file,
+/// both live and from the recording, and attribute `add()` to it. Before the
+/// tracer recorded the host file it mapped, turbo resolved `libs/libadd.so`
+/// against its own working directory and failed with `AddressNotCovered`.
+#[test]
+fn relative_ld_library_path_resolves_against_the_guest_cwd() {
+    use turbo::main_interface::Overlap;
+
+    let guest_cwd = workspace_root().join("test_bins/linker_flavours");
+    for overlap in [Overlap::On, Overlap::Off] {
+        let run = TurboTest::new(&format!("relative_ld_library_path_{overlap:?}"), RELOC_BIN)
+            .bin_work_dir(&guest_cwd)
+            .guest_env("LD_LIBRARY_PATH", "libs")
+            .overlap(overlap)
+            .run();
+
+        assert!(mapped_libadd(&run), "{overlap:?}: libadd.so was not mapped");
+        let attributed = run
+            .perf_data()
+            .functions
+            .iter()
+            .any(|f| &*f.name == "add" && f.instructions > 0);
+        assert!(
+            attributed,
+            "{overlap:?}: add() was not attributed to libadd.so"
+        );
+    }
+}

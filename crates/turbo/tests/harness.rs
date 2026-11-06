@@ -282,6 +282,13 @@ impl TurboTest {
         self
     }
 
+    /// The guest's working directory (`--bin-work-dir`): what relative paths
+    /// the guest uses, e.g. in `LD_LIBRARY_PATH`, are relative to.
+    pub fn bin_work_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.record.bin_work_dir = Some(dir.into());
+        self
+    }
+
     /// Set any `turbo process` / `turbo run` flag by field, e.g.
     /// `.process(|p| p.perfetto = true)`. A typed escape hatch instead of one
     /// wrapper method per flag, so `ProcessArgs` stays the single declaration
