@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use qemu_plugin::{PluginId, VCPUIndex};
+use turbo_tracer_shared::HostFile;
 
 use super::{PerVCPUData, VCPUArray};
 
@@ -45,8 +46,9 @@ struct SyscallState {
     /// Per-vCPU `(fd, offset)` captured at `mmap` entry, resolved to a base
     /// address on syscall return.
     pending_mmap: HashMap<VCPUIndex, (i64, u64)>,
-    /// Discovered shared objects: guest path -> runtime load base.
-    libs: HashMap<String, u64>,
+    /// Discovered shared objects: guest path -> runtime load base, and the
+    /// host file behind it when it could be identified.
+    libs: HashMap<String, (u64, Option<HostFile>)>,
 }
 
 static WATCH: OnceLock<SyscallWatch> = OnceLock::new();
@@ -84,12 +86,17 @@ impl SyscallWatch {
         }
     }
 
-    /// The shared objects discovered so far: guest path -> load base.
-    pub(crate) fn libs() -> Vec<(String, u64)> {
+    /// The shared objects discovered so far: guest path, load base, host file.
+    pub(crate) fn libs() -> Vec<(String, u64, Option<HostFile>)> {
         WATCH
             .get()
             .and_then(|w| w.state.lock().ok())
-            .map(|s| s.libs.iter().map(|(p, &b)| (p.clone(), b)).collect())
+            .map(|s| {
+                s.libs
+                    .iter()
+                    .map(|(p, (b, h))| (p.clone(), *b, h.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -188,6 +195,8 @@ extern "C" fn on_syscall_ret(_id: PluginId, vcpu: VCPUIndex, num: i64, ret: i64)
             if watch.read(vcpu, base, 4).as_deref() != Some(b"\x7fELF") {
                 return;
             }
+            // Host syscalls only, no guest memory: safe to do unlocked too.
+            let host_file = host_file_for_fd(fd);
             let Ok(mut s) = watch.state.lock() else {
                 return;
             };
@@ -197,12 +206,37 @@ extern "C" fn on_syscall_ret(_id: PluginId, vcpu: VCPUIndex, num: i64, ret: i64)
             // A small object can map several segments at page-aligned file
             // offset 0 (each starting with the ELF header); the load base is
             // the lowest such address.
-            if s.libs.get(&path).is_none_or(|&existing| base < existing) {
-                log::debug!("libmap: {path} @ 0x{base:x}");
-                s.libs.insert(path, base);
+            if s.libs
+                .get(&path)
+                .is_none_or(|&(existing, _)| base < existing)
+            {
+                log::debug!("libmap: {path} @ 0x{base:x} ({host_file:?})");
+                s.libs.insert(path, (base, host_file));
                 watch.libs_changed.store(true, Ordering::Relaxed);
             }
         }
         _ => {}
     }
+}
+
+/// The host file open as guest descriptor `fd`.
+///
+/// QEMU user mode does not translate descriptors for regular files: the
+/// guest's fd *is* QEMU's fd, so `/proc/self/fd/<fd>` names the very file
+/// being mapped -- however the guest's loader found it. `metadata` follows the
+/// link to the open file itself, so the identity recorded is that of the bytes
+/// being mapped even if the path has since been replaced.
+fn host_file_for_fd(fd: i64) -> Option<HostFile> {
+    use std::os::unix::fs::MetadataExt;
+    let link = format!("/proc/self/fd/{fd}");
+    let path = std::fs::read_link(&link).ok()?;
+    let meta = std::fs::metadata(&link).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(HostFile {
+        path: path.to_string_lossy().into_owned(),
+        size: meta.size(),
+        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+    })
 }
