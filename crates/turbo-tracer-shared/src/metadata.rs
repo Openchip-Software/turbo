@@ -39,8 +39,9 @@ pub struct MemMapInfo {
 
 /// One dynamically-loaded shared object: its guest path (as passed to `openat`)
 /// and the runtime load base (the `mmap` return for the file-offset-0 segment,
-/// == the module load bias). The consumer resolves the guest path to a host
-/// path (sysroot prefix / `$ORIGIN` fallback) when loading the ELF.
+/// == the module load bias). When the producer could identify it, `host_file`
+/// names the exact host file QEMU mapped; otherwise the consumer resolves the
+/// guest path to a host path (sysroot prefix, then verbatim) itself.
 ///
 /// Discovered by the turbo tracer plugin observing the guest's `openat`/`mmap`
 /// syscalls — authoritative, and (unlike scraping LD_DEBUG stderr) it also
@@ -50,6 +51,31 @@ pub struct MemMapInfo {
 pub struct LibMapping {
     pub path: String,
     pub base_address: u64,
+    /// The host file behind the mapping, as the producer saw it at `mmap`
+    /// time. `None` from producers that predate it, or when it could not be
+    /// determined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_file: Option<HostFile>,
+}
+
+/// The host file a guest mapping came from, and enough of its identity to
+/// tell whether it has changed since: a consumer reading a recording later
+/// must decode the same bytes QEMU executed, or every PC in that object is
+/// attributed to the wrong instruction.
+///
+/// In QEMU user mode a guest file descriptor is a host file descriptor, so
+/// the producer reads this straight off the descriptor being mapped
+/// (`/proc/self/fd/<fd>` and `fstat`). That makes the path exact whatever led
+/// the guest's loader to it -- QEMU's `-L` sysroot, an rpath, a relative
+/// `LD_LIBRARY_PATH`, `openat` relative to a directory fd, or symlinks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFile {
+    /// Absolute host path, symlinks resolved.
+    pub path: String,
+    /// Size in bytes at `mmap` time.
+    pub size: u64,
+    /// Modification time at `mmap` time, in nanoseconds since the epoch.
+    pub mtime_ns: i128,
 }
 
 /// Metadata the turbo tracer plugin emits for a run: the main-binary memory-map info
@@ -125,5 +151,27 @@ mod tests {
         let legacy = r#"{ "vlen_bits": 128, "meminfo": null, "libs": [] }"#;
         let read: TurboMetadata = serde_json::from_str(legacy).unwrap();
         assert_eq!(read.map_generation, 0);
+    }
+
+    #[test]
+    fn host_file_is_optional_on_the_wire() {
+        let legacy = r#"{ "path": "/lib/libc.so.6", "base_address": 4096 }"#;
+        let read: LibMapping = serde_json::from_str(legacy).unwrap();
+        assert_eq!(read.host_file, None);
+        // ...and an absent one is not written, so older consumers see the
+        // same shape as before.
+        assert!(!serde_json::to_string(&read).unwrap().contains("host_file"));
+
+        let with = LibMapping {
+            host_file: Some(HostFile {
+                path: "/sysroot/lib/libc.so.6".into(),
+                size: 10,
+                mtime_ns: 1_700_000_000_000_000_000,
+            }),
+            ..read
+        };
+        let back: LibMapping =
+            serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
     }
 }

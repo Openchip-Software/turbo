@@ -545,6 +545,7 @@ mod tests {
                 .map(|&(path, base_address)| turbo_tracer_shared::LibMapping {
                     path: path.to_string(),
                     base_address,
+                    host_file: None,
                 })
                 .collect(),
             map_generation: 1,
