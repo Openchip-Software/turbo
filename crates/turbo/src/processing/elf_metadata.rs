@@ -163,52 +163,33 @@ impl ElfMetadata {
             base
         );
 
-        if !so_path_buf.exists() {
-            log::error!(
-                "Shared library {:?} does not exist (is `loader_path` in \
-                 environment_config.json the guest sysroot?), skipping",
-                so_path_buf
-            );
-            return Ok(());
-        }
+        // `MemoryMap` only hands over files it found, so any failure here is
+        // a file that vanished or is not an ELF. It used to be logged and
+        // skipped, and the run then died on the object's first instruction
+        // with an `AddressNotCovered` that named a PC but not the file.
+        let unusable = |why: String| {
+            RerfError::metadata_init_failed(format!(
+                "shared object {} (mapped at 0x{base:x}) cannot be loaded: {why}",
+                so_path.display()
+            ))
+        };
+        let so_data = std::fs::read(&so_path_buf).map_err(|e| unusable(e.to_string()))?;
+        let so_elf = elf::ElfBytes::<elf::endian::LittleEndian>::minimal_parse(so_data.as_ref())
+            .map_err(|e| unusable(format!("not a valid ELF ({e})")))?;
+        let (_so_base, so_size, _is_dynamic) = calculate_elf_virt_range(&so_elf);
 
-        match std::fs::read(&so_path_buf) {
-            Ok(so_data) => {
-                // Parse to get size
-                match elf::ElfBytes::<elf::endian::LittleEndian>::minimal_parse(so_data.as_ref()) {
-                    Ok(so_elf) => {
-                        let (_so_base, so_size, _is_dynamic) = calculate_elf_virt_range(&so_elf);
+        self.shared_libs.push(SharedLibInfo {
+            base_address: base,
+            data: Arc::from(so_data),
+            path: so_path_buf.clone(),
+        });
 
-                        self.shared_libs.push(SharedLibInfo {
-                            base_address: base,
-                            data: Arc::from(so_data),
-                            path: so_path_buf.clone(),
-                        });
-
-                        log::debug!(
-                            "Successfully cached shared library {} at 0x{:x}, size 0x{:x}",
-                            so_path.display(),
-                            base,
-                            so_size
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Could not parse ELF from shared library {}: {:?}",
-                            so_path.display(),
-                            e
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                log::warn!(
-                    "Could not read shared library {}: {:?}",
-                    so_path.display(),
-                    e
-                );
-            }
-        }
+        log::debug!(
+            "Successfully cached shared library {} at 0x{:x}, size 0x{:x}",
+            so_path.display(),
+            base,
+            so_size
+        );
         Ok(())
     }
 }

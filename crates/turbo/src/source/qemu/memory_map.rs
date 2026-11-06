@@ -167,16 +167,18 @@ impl MemoryMap {
 
         // Shared libraries, discovered by the plugin from the guest's
         // openat/mmap syscalls: authoritative runtime bases, and it catches
-        // dlopen'd objects too. The plugin records the path as the *guest*
-        // named it, so it is mapped to the host file QEMU actually opened.
+        // dlopen'd objects too. Each is mapped to the host file QEMU actually
+        // opened -- see `host_object`.
         let mut objects: Vec<ObjectMapping> = metadata
             .libs
-            .into_iter()
-            .map(|m| ObjectMapping {
-                path: resolve_guest_path(loader_path, &m.path),
-                base_address: m.base_address,
+            .iter()
+            .map(|m| {
+                Ok(ObjectMapping {
+                    path: host_object(loader_path, m)?,
+                    base_address: m.base_address,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let lib_count = objects.len();
 
         match dynamic_linker(&main_elf, &info, binary_path, loader_path)? {
@@ -218,6 +220,107 @@ fn resolve_guest_path(loader_path: &Path, guest: &str) -> PathBuf {
         return candidate;
     }
     PathBuf::from(guest)
+}
+
+/// The host file to decode a discovered library from.
+///
+/// The producer's own record of the file it mapped (`host_file`) wins: it is
+/// exact, where re-deriving the file from the guest path cannot be (a relative
+/// `LD_LIBRARY_PATH` names a file relative to the *guest's* working directory,
+/// not ours). Failing that -- metadata from an older producer, or a recording
+/// moved to a host where that path does not exist -- the guest path is
+/// resolved the way QEMU's `-L` does.
+///
+/// Either way the file must exist, and must still be the file that was
+/// mapped. A missing library used to be skipped with a log line, which
+/// surfaced much later as an unrelated-looking `AddressNotCovered` on its
+/// first instruction; a changed one would be decoded as if it were the
+/// original, attributing every PC in it to the wrong instruction.
+fn host_object(loader_path: &Path, m: &turbo_tracer_shared::LibMapping) -> Result<PathBuf> {
+    if let Some(recorded) = &m.host_file {
+        let path = PathBuf::from(&recorded.path);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            check_unchanged(m, recorded, &path, &meta, true)?;
+            return Ok(path);
+        }
+        log::warn!(
+            "{} was mapped from {}, which does not exist on this host; resolving the guest \
+             path under {} instead",
+            m.path,
+            recorded.path,
+            loader_path.display()
+        );
+    }
+
+    let path = resolve_guest_path(loader_path, &m.path);
+    let meta = std::fs::metadata(&path).map_err(|_| {
+        let mut tried = Vec::new();
+        if let Some(recorded) = &m.host_file {
+            tried.push(recorded.path.clone());
+        }
+        if let Some(candidate) = m
+            .path
+            .strip_prefix('/')
+            .and_then(|rel| crate::util::join_under(loader_path, rel))
+        {
+            tried.push(candidate.display().to_string());
+        }
+        tried.push(m.path.clone());
+        anyhow::anyhow!(
+            "shared library {} (mapped at 0x{:x}) is not on this host; looked for: {}. \
+             Point `loader_path` in environment_config.json at the guest sysroot the program \
+             was run with, or make the library available at one of those paths",
+            m.path,
+            m.base_address,
+            tried.join(", ")
+        )
+    })?;
+    if let Some(recorded) = &m.host_file {
+        check_unchanged(m, recorded, &path, &meta, false)?;
+    }
+    Ok(path)
+}
+
+/// Refuse a library that is not the file the guest mapped.
+///
+/// At the recorded path, size and mtime must both match. At a different path
+/// (a recording moved between hosts, with the sysroot copied over) the mtime
+/// rarely survives the copy, so only the size is required to match there; a
+/// differing mtime is reported but accepted.
+fn check_unchanged(
+    m: &turbo_tracer_shared::LibMapping,
+    recorded: &turbo_tracer_shared::HostFile,
+    path: &Path,
+    meta: &std::fs::Metadata,
+    same_path: bool,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let size_differs = meta.size() != recorded.size;
+    let mtime_differs = mtime_ns != recorded.mtime_ns;
+    if size_differs || (same_path && mtime_differs) {
+        anyhow::bail!(
+            "shared library {} has changed since it was mapped: the guest ran {} ({} bytes, \
+             mtime {}ns), but {} is now {} bytes, mtime {}ns. Decoding it would attribute its \
+             instructions to the wrong code; restore the original file or re-record",
+            m.path,
+            recorded.path,
+            recorded.size,
+            recorded.mtime_ns,
+            path.display(),
+            meta.size(),
+            mtime_ns
+        );
+    }
+    if mtime_differs {
+        log::warn!(
+            "{}: using {} in place of the recorded {}; same size, different mtime",
+            m.path,
+            path.display(),
+            recorded.path
+        );
+    }
+    Ok(())
 }
 
 /// Lowest vaddr of any executable `PT_LOAD` segment: the offset that QEMU's
@@ -526,6 +629,110 @@ mod tests {
         out
     }
 
+    /// Like [`write_metadata`], for mappings that carry a `host_file`.
+    fn write_metadata_libs(work_dir: &Path, libs: Vec<turbo_tracer_shared::LibMapping>) {
+        write_metadata(work_dir, &[]);
+        let mut m = turbo_tracer_shared::TurboMetadata::read_from_workdir(work_dir).unwrap();
+        m.libs = libs;
+        m.write_to_workdir(work_dir).unwrap();
+    }
+
+    /// The `host_file` a producer would record for `path` right now.
+    fn host_file_of(path: &Path) -> turbo_tracer_shared::HostFile {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).unwrap();
+        turbo_tracer_shared::HostFile {
+            path: path.display().to_string(),
+            size: meta.size(),
+            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        }
+    }
+
+    /// The producer's `host_file` wins over re-deriving the file from the guest
+    /// path: here the guest named it relative to its own working directory,
+    /// which means nothing to us.
+    #[test]
+    fn recorded_host_file_is_used_over_the_guest_path() {
+        let dir = tmp_dir("host_file_wins");
+        let bin = dir.join("static.riscv");
+        std::fs::write(&bin, elf_with(None, true)).unwrap();
+        let lib = dir.join("guest-cwd/libs/libadd.so");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, b"lib").unwrap();
+        write_metadata_libs(
+            &dir,
+            vec![turbo_tracer_shared::LibMapping {
+                path: "libs/libadd.so".into(),
+                base_address: 0x4000_0000,
+                host_file: Some(host_file_of(&lib)),
+            }],
+        );
+
+        let map =
+            MemoryMap::from_qemu_output(&bin, &dir, &dir.join("sysroot"), None, None).unwrap();
+
+        assert_eq!(map.objects[0].path, lib);
+    }
+
+    /// A library rewritten between recording and processing is refused: its
+    /// bytes are not the ones the guest executed.
+    #[test]
+    fn a_library_changed_since_recording_is_refused() {
+        let dir = tmp_dir("host_file_changed");
+        let bin = dir.join("static.riscv");
+        std::fs::write(&bin, elf_with(None, true)).unwrap();
+        let lib = dir.join("libadd.so");
+        std::fs::write(&lib, b"original").unwrap();
+        let recorded = host_file_of(&lib);
+        std::fs::write(&lib, b"rebuilt, longer").unwrap();
+        write_metadata_libs(
+            &dir,
+            vec![turbo_tracer_shared::LibMapping {
+                path: lib.display().to_string(),
+                base_address: 0x4000_0000,
+                host_file: Some(recorded),
+            }],
+        );
+
+        let err = MemoryMap::from_qemu_output(&bin, &dir, &dir, None, None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("has changed since it was mapped"), "{err}");
+    }
+
+    /// A recording processed on another host, where the recorded path does not
+    /// exist but the sysroot was copied over: the guest path resolves under
+    /// `loader_path`, and a same-size file is accepted even though copying it
+    /// changed its mtime.
+    #[test]
+    fn a_moved_recording_falls_back_to_the_sysroot_when_the_size_matches() {
+        let dir = tmp_dir("host_file_moved");
+        let bin = dir.join("static.riscv");
+        std::fs::write(&bin, elf_with(None, true)).unwrap();
+        let sysroot = dir.join("copied-sysroot");
+        std::fs::create_dir_all(sysroot.join("lib")).unwrap();
+        let copy = sysroot.join("lib/libc.so.6");
+        std::fs::write(&copy, b"libc").unwrap();
+        let recorded = turbo_tracer_shared::HostFile {
+            path: "/nonexistent/original-host/lib/libc.so.6".into(),
+            mtime_ns: 1,
+            ..host_file_of(&copy)
+        };
+        write_metadata_libs(
+            &dir,
+            vec![turbo_tracer_shared::LibMapping {
+                path: "/lib/libc.so.6".into(),
+                base_address: 0x4000_0000,
+                host_file: Some(recorded),
+            }],
+        );
+
+        let map = MemoryMap::from_qemu_output(&bin, &dir, &sysroot, None, None).unwrap();
+
+        assert_eq!(map.objects[0].path, copy);
+    }
+
     /// Write a `turbo_metadata.json` into `work_dir` describing a guest that
     /// mapped the given (guest-path, base) shared objects.
     fn write_metadata(work_dir: &Path, libs: &[(&str, u64)]) {
@@ -599,7 +806,9 @@ mod tests {
 
     /// A guest path that climbs out of the sysroot is not joined under it
     /// (which would name a host file outside the sysroot); like QEMU's `-L`,
-    /// it falls back to the guest path verbatim.
+    /// it falls back to the guest path verbatim -- and when that does not
+    /// exist either, the map is refused, naming what was tried, rather than
+    /// built with a library that will fail on its first instruction.
     #[test]
     fn shared_lib_path_escaping_the_sysroot_falls_back_to_the_guest_path() {
         let dir = tmp_dir("lib_escape");
@@ -610,9 +819,14 @@ mod tests {
         std::fs::write(dir.join("secret.so"), b"outside").unwrap();
         write_metadata(&dir, &[("/../secret.so", 0x4000_0000)]);
 
-        let map = MemoryMap::from_qemu_output(&bin, &dir, &sysroot, None, None).unwrap();
+        let err = MemoryMap::from_qemu_output(&bin, &dir, &sysroot, None, None)
+            .unwrap_err()
+            .to_string();
 
-        assert_eq!(map.objects[0].path, PathBuf::from("/../secret.so"));
+        assert!(
+            err.contains("/../secret.so") && err.contains("not on this host"),
+            "{err}"
+        );
     }
 
     /// The sysroot lookup itself must refuse a `..` escape: a plain `join`
