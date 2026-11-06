@@ -564,7 +564,7 @@ fn test_run_in(runner: &QemuRunner, dir: &Path) -> anyhow::Result<()> {
     }
 
     prepared
-        .build_memory_map(false)
+        .build_memory_map()
         .context("plugin metadata does not match this turbo")?;
 
     let trace = work_dir.join("turbo_trace_vcpu0.bin");
