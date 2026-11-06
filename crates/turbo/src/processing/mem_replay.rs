@@ -120,6 +120,14 @@ struct BlockPlan {
 }
 
 impl MemReplay {
+    /// Switch to a grown program image (the current one with modules
+    /// appended). The per-PC and per-block memos stay valid: a PC is only ever
+    /// looked up once its module is in the map, so no memo records a miss
+    /// that the new modules would turn into a hit.
+    pub fn update_modules(&mut self, modules: Arc<Modules>) {
+        self.modules = modules;
+    }
+
     pub fn new(modules: Arc<Modules>, vlenb: u64) -> Self {
         Self {
             modules,

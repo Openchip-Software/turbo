@@ -44,6 +44,11 @@ impl CacheSim {
         })
     }
 
+    /// Switch to a grown program image; see [`MemReplay::update_modules`].
+    pub fn update_modules(&mut self, modules: Arc<Modules>) {
+        self.replay.update_modules(modules);
+    }
+
     /// Feed every vector memory instruction of `block` to the model, in program
     /// order, reporting each one's own counts to `on_insn`.
     pub fn block(
