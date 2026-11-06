@@ -76,6 +76,14 @@ impl SyscallWatch {
             .is_some_and(|w| w.libs_changed.swap(false, Ordering::Relaxed))
     }
 
+    /// Re-arm [`libs_changed`](Self::libs_changed), for a caller whose attempt
+    /// to persist the current mappings failed and must be retried.
+    pub(crate) fn mark_libs_changed() {
+        if let Some(w) = WATCH.get() {
+            w.libs_changed.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The shared objects discovered so far: guest path -> load base.
     pub(crate) fn libs() -> Vec<(String, u64)> {
         WATCH
