@@ -101,6 +101,9 @@ struct WriteJob {
     records: Vec<u8>,
     /// ROI markers captured during this window.
     roi_markers: Vec<RoiRtMarker>,
+    /// The memory-map generation when this window was cut; see
+    /// [`crate::map_generation`] for why that bounds every PC in it.
+    map_generation: u64,
     /// Encoder-side numbers for the per-batch debug line; `None` unless debug
     /// logging is on, in which case the writer emits the line (it owns the
     /// on-disk totals the line also needs).
@@ -162,6 +165,7 @@ fn writer_loop(
             dict,
             mut records,
             roi_markers,
+            map_generation,
             debug,
         } = job;
 
@@ -172,7 +176,7 @@ fn writer_loop(
 
         let extras = BatchExtrasRef {
             roi_markers: &roi_markers,
-            map_generation: 0,
+            map_generation,
         };
         if let Err(e) = record_log.append_batch(&chunk, extras) {
             dlog!(
@@ -535,10 +539,13 @@ impl TraceEncoder {
 
         // Move the window's records out rather than copying them: the writer
         // owns the buffer until it hands it back on `spare_rx`.
+        // Sampled after every record in the window was produced, which is
+        // what makes it an upper bound on the generation any of them needs.
         let job = WriteJob {
             dict,
             records: std::mem::take(&mut self.records),
             roi_markers,
+            map_generation: crate::map_generation::current(),
             debug,
         };
 

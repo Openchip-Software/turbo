@@ -89,6 +89,7 @@ use qemu_plugin::{PluginU64, Scoreboard};
 mod trace_encoder;
 use trace_encoder::*;
 
+mod map_generation;
 mod syscall_watch;
 use syscall_watch::SyscallWatch;
 mod vl_compute;
@@ -1723,7 +1724,13 @@ impl TurboTracePlugin {
     /// Write the cached meminfo plus the discovered shared-object mappings to
     /// the working directory as the single `TURBO_METADATA_FILE`. Called once
     /// meminfo is captured, then again each time a new library is discovered.
+    ///
+    /// Each successful write carries, then publishes, the next map generation
+    /// (see [`map_generation`]); batches cut from then on are stamped with it.
+    /// A failed write publishes nothing and re-arms the library change flag,
+    /// so the next translation retries instead of the mapping being lost.
     fn write_metadata(&self) {
+        let generation = map_generation::next();
         let libs: Vec<turbo_tracer_shared::LibMapping> = SyscallWatch::libs()
             .into_iter()
             .map(|(path, base_address)| turbo_tracer_shared::LibMapping { path, base_address })
@@ -1738,18 +1745,25 @@ impl TurboTracePlugin {
             vlen_bits: u32::from(self.vlenb) * 8,
             meminfo: self.meminfo.clone(),
             libs,
-            map_generation: 0,
+            map_generation: generation,
         };
         match metadata.write_to_workdir(&self.workdir) {
-            Ok(()) => log::info!(
-                "metadata: wrote meminfo + {} shared-object mapping(s) to {}",
-                metadata.libs.len(),
-                self.workdir.display()
-            ),
-            Err(e) => log::warn!(
-                "metadata: failed to write to {}: {e}",
-                self.workdir.display()
-            ),
+            Ok(()) => {
+                map_generation::publish(generation);
+                log::info!(
+                    "metadata: wrote generation {generation}: meminfo + {} shared-object \
+                     mapping(s) to {}",
+                    metadata.libs.len(),
+                    self.workdir.display()
+                )
+            }
+            Err(e) => {
+                SyscallWatch::mark_libs_changed();
+                log::warn!(
+                    "metadata: failed to write generation {generation} to {}: {e}",
+                    self.workdir.display()
+                )
+            }
         }
     }
 
