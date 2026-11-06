@@ -305,7 +305,6 @@ pub(crate) struct PreparedQemuRun {
 impl PreparedQemuRun {
     pub(crate) fn build_memory_map(
         &self,
-        require_all_needed: bool,
     ) -> anyhow::Result<crate::source::qemu::memory_map::MemoryMap> {
         crate::source::qemu::memory_map::MemoryMap::from_qemu_output(
             &self.binary_full_path,
@@ -313,7 +312,6 @@ impl PreparedQemuRun {
             &self.loader_path,
             Some(self.run_id),
             Some(self.vlen_bits),
-            require_all_needed,
         )
     }
 }

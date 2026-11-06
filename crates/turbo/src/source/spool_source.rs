@@ -111,10 +111,10 @@ pub(crate) struct QemuPreparedMap {
 
 impl MemoryMapProvider for QemuPreparedMap {
     fn try_build(&mut self, producer_finished: bool) -> Result<Option<MemoryMap>, RerfError> {
-        // `build_memory_map(require_all_needed)`: while QEMU runs, insist every
-        // needed side file is present (a partial map would resolve PCs against
-        // the wrong bases); once it has exited, take what is there.
-        match self.prepared.build_memory_map(!producer_finished) {
+        // Whatever generation is on disk: objects mapped after it arrive as
+        // updates (see `SpoolSource::release`), so there is no need to wait
+        // for `ld.so` to finish before decoding can start.
+        match self.prepared.build_memory_map() {
             Ok(map) => Ok(Some(map)),
             Err(err) if producer_finished => Err(RerfError::metadata_init_failed(format!(
                 "No MemoryMap available after QEMU exit: {}. This likely means QEMU failed to run.",
@@ -154,10 +154,8 @@ impl MemoryMapProvider for RecordedDirMap {
         // No run of its own, so nothing to check the recording against: `None`
         // for run_id (skip the staleness check) and `None` for VLEN.
         // `resolve_trace_format` is what compares this recording's VLEN with the
-        // invocation's configured one. `require_all_needed` is false: the guest
-        // has already exited, so there is nothing left to wait for.
-        match MemoryMap::from_qemu_output(&self.binary, &self.dir, &self.loader, None, None, false)
-        {
+        // invocation's configured one.
+        match MemoryMap::from_qemu_output(&self.binary, &self.dir, &self.loader, None, None) {
             Ok(map) => {
                 log::info!(
                     "Recovered memory-map info from {} in {:?}: {} object(s)",

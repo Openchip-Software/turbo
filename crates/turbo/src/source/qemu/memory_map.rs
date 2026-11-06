@@ -65,20 +65,16 @@ impl MemoryMap {
     ///   loudly if the plugin recorded a different one (a QEMU build that caps
     ///   VLEN clamps it silently). `None` from a consumer that asked for
     ///   nothing, i.e. one reading a recording it did not make.
-    /// * `require_all_needed` - error out unless at least as many shared objects
-    ///   have been discovered as the binary's `DT_NEEDED` count. The live-trace
-    ///   path sets this while QEMU runs, so it doesn't freeze a snapshot taken
-    ///   before `ld.so` finished mapping: meminfo is written at first vCPU init,
-    ///   while `libs` fills in as `ld.so`'s own openat/mmap syscalls execute.
-    ///   Callers building a map after the guest exited pass `false` and accept
-    ///   whatever was captured.
+    ///
+    /// The map is a snapshot of one metadata generation. On the live path it
+    /// is usually built before `ld.so` has mapped anything; objects mapped
+    /// later reach the consumer as `MemoryMapUpdate`s (see `SpoolSource`).
     pub fn from_qemu_output(
         binary_path: &Path,
         work_dir: &Path,
         loader_path: &Path,
         run_id: Option<RunId>,
         expected_vlen_bits: Option<u32>,
-        require_all_needed: bool,
     ) -> Result<Self> {
         const FILE: &str = turbo_tracer_shared::TURBO_METADATA_FILE;
 
@@ -184,19 +180,7 @@ impl MemoryMap {
         let lib_count = objects.len();
 
         match dynamic_linker(&main_elf, &info, binary_path, loader_path)? {
-            Some(dl) => {
-                if require_all_needed {
-                    let needed = needed_count(&main_elf, binary_path)?;
-                    if lib_count < needed {
-                        anyhow::bail!(
-                            "only {lib_count}/{needed} DT_NEEDED shared object(s) discovered \
-                             so far in {}",
-                            work_dir.display()
-                        );
-                    }
-                }
-                objects.push(dl);
-            }
+            Some(dl) => objects.push(dl),
             None => log::debug!("No PT_INTERP in main binary; treating as statically linked"),
         }
 
@@ -247,22 +231,6 @@ fn min_exec_vaddr(elf: &Elf<'_>, path: &Path) -> Result<u64> {
                 .min()
         })
         .with_context(|| format!("{} has no executable PT_LOAD segment", path.display()))
-}
-
-/// Count `DT_NEEDED` entries: the number of shared objects `ld.so` is expected
-/// to map at startup. Used to tell a live-trace snapshot taken mid-load from one
-/// taken once loading has finished.
-fn needed_count(elf: &Elf<'_>, path: &Path) -> Result<usize> {
-    let Some(dynamic) = elf
-        .dynamic()
-        .with_context(|| format!("reading .dynamic section of {}", path.display()))?
-    else {
-        return Ok(0);
-    };
-    Ok(dynamic
-        .iter()
-        .filter(|d| d.d_tag == elf::abi::DT_NEEDED)
-        .count())
 }
 
 /// Recover the dynamic linker's load base.
@@ -602,7 +570,7 @@ mod tests {
         std::fs::write(sysroot.join("lib/libc.so.6"), b"stand-in").unwrap();
         write_metadata(&dir, &[("/lib/libc.so.6", 0x4000_0000)]);
 
-        let map = MemoryMap::from_qemu_output(&bin, &dir, &sysroot, None, None, false).unwrap();
+        let map = MemoryMap::from_qemu_output(&bin, &dir, &sysroot, None, None).unwrap();
 
         assert_eq!(map.objects.len(), 1, "{:?}", map.objects);
         assert_eq!(map.objects[0].path, sysroot.join("lib/libc.so.6"));
@@ -623,8 +591,7 @@ mod tests {
         write_metadata(&dir, &[(&guest, 0x4000_0000)]);
 
         let map =
-            MemoryMap::from_qemu_output(&bin, &dir, &dir.join("my-sysroot"), None, None, false)
-                .unwrap();
+            MemoryMap::from_qemu_output(&bin, &dir, &dir.join("my-sysroot"), None, None).unwrap();
 
         assert_eq!(map.objects[0].path, local_lib);
     }
@@ -642,7 +609,7 @@ mod tests {
         std::fs::write(dir.join("secret.so"), b"outside").unwrap();
         write_metadata(&dir, &[("/../secret.so", 0x4000_0000)]);
 
-        let map = MemoryMap::from_qemu_output(&bin, &dir, &sysroot, None, None, false).unwrap();
+        let map = MemoryMap::from_qemu_output(&bin, &dir, &sysroot, None, None).unwrap();
 
         assert_eq!(map.objects[0].path, PathBuf::from("/../secret.so"));
     }
