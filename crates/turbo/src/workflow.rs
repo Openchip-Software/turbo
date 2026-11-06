@@ -793,6 +793,7 @@ pub fn run_perf_workflow_opt(
                         message_id,
                         roi_markers,
                         hart_id,
+                        ..
                     } => {
                         if trace_data.is_empty() {
                             continue;

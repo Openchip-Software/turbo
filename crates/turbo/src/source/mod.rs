@@ -65,6 +65,9 @@ pub enum TraceData {
         message_id: u32,
         roi_markers: Vec<RoiRtMarker>,
         hart_id: u32,
+        /// The memory-map generation the producer stamped on this batch: the
+        /// map must be at least this new before the batch is decoded.
+        map_generation: u64,
     },
     /// Memory map ready; sent once, before any trace data.
     MemoryMapReady(MemoryMap),
