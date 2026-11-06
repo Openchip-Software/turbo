@@ -317,6 +317,31 @@ fn publish_live_snapshot(
 /// only knows it was handed a path. A file that is not an ELF, a truncated one,
 /// or one whose sections cannot be read all arrive here, and used to abort the
 /// process with `init must be ok` and a byte range for a message.
+/// Load the objects a [`TraceData::MemoryMapUpdate`] reports and return the
+/// program image with them appended.
+fn grow_program_image(
+    metadata: &mut ElfMetadata,
+    modules: &processing::enricher::Modules,
+    generation: u64,
+    added: &[crate::source::qemu::memory_map::ObjectMapping],
+) -> Result<processing::enricher::Modules, RerfError> {
+    let known = metadata.iterate_executable_segments().len();
+    for obj in added {
+        metadata.add_shared_lib(obj.base_address, &obj.path)?;
+    }
+    let segments = metadata.iterate_executable_segments().split_off(known);
+    log::info!(
+        "memory map generation {generation}: loading {} new object(s): {}",
+        segments.len(),
+        added
+            .iter()
+            .map(|o| format!("{} @ 0x{:x}", o.path.display(), o.base_address))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(modules.with_segments(segments))
+}
+
 fn initialize_elf_metadata(metadata: &mut ElfMetadata, binary: &Path) -> Result<(), RerfError> {
     metadata.initialize().map_err(|e| {
         RerfError::metadata_init_failed(format!(
@@ -490,6 +515,14 @@ pub fn run_perf_workflow_opt(
                     initialize_elf_metadata(&mut metadata, &binary)?;
                     metadata_ready = true;
                 }
+                TraceData::MemoryMapUpdate { generation, .. } => {
+                    // Sources only send updates after the map itself; dropping
+                    // one would lose objects the trace is about to execute.
+                    return Err(RerfError::metadata_init_failed(format!(
+                        "memory-map update (generation {generation}) arrived before the \
+                         memory map; this is a turbo bug"
+                    )));
+                }
                 TraceData::Trace {
                     trace_data,
                     message_id,
@@ -559,8 +592,14 @@ pub fn run_perf_workflow_opt(
         })?,
     );
 
+    // The program image as of the last map message routed. Grows (never
+    // changes in place) when the source reports newly mapped objects, and
+    // every job carries the image current when it was routed -- so the update
+    // a source places ahead of a batch is applied, on whichever worker owns
+    // that hart, before the batch is decoded.
+    let mut current_modules = modules.clone();
+
     let factory = processing::decode_pool::EnricherFactory {
-        modules: modules.clone(),
         workdir: workdir.clone(),
         source_dirs: source_dirs.clone(),
         shared_trace: shared_trace_arc.clone(),
@@ -820,6 +859,7 @@ pub fn run_perf_workflow_opt(
                             hart_id,
                             trace_data,
                             roi_markers,
+                            modules: current_modules.clone(),
                         };
                         // Blocks when the worker is behind: that is the intended
                         // backpressure, and it cannot stall the guest (QEMU
@@ -835,6 +875,14 @@ pub fn run_perf_workflow_opt(
                     }
                     TraceData::MemoryMapReady(_) | TraceData::NoMemoryMap => {
                         log::debug!("Ignoring duplicate memory-map message");
+                    }
+                    TraceData::MemoryMapUpdate { generation, added } => {
+                        current_modules = Arc::new(grow_program_image(
+                            &mut metadata,
+                            &current_modules,
+                            generation,
+                            &added,
+                        )?);
                     }
                 }
             }
@@ -900,6 +948,12 @@ pub fn run_perf_workflow_opt(
         }
     });
     pool_result?;
+
+    // A hart whose last window predates a late update still holds an older
+    // image; finalization (annotation, symbol names) must see every object.
+    for enricher in enrichers.values_mut() {
+        enricher.update_modules(current_modules.clone());
+    }
 
     // A run that decoded nothing has no profile to report, and the empty
     // `perf_data_final.json` that used to be written for one is the most

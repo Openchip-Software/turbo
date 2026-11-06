@@ -69,19 +69,32 @@ pub enum TraceData {
         /// map must be at least this new before the batch is decoded.
         map_generation: u64,
     },
-    /// Memory map ready; sent once, before any trace data.
+    /// Memory map ready; sent once, before any trace data. Objects mapped
+    /// later arrive as [`TraceData::MemoryMapUpdate`].
     MemoryMapReady(MemoryMap),
     /// No memory map could be recovered for this trace: the consumer
     /// initializes against the main binary alone. Sent in place of
     /// [`TraceData::MemoryMapReady`], and likewise before any trace data.
     NoMemoryMap,
+    /// Objects the guest mapped after the map last sent: `dlopen`, or
+    /// libraries `ld.so` mapped after the first metadata write. Always
+    /// precedes the first batch whose `map_generation` needs it, so applying
+    /// updates in stream order is enough for every batch to resolve.
+    MemoryMapUpdate {
+        /// The metadata generation the map now corresponds to.
+        generation: u64,
+        /// Objects not in any earlier map message.
+        added: Vec<crate::source::qemu::memory_map::ObjectMapping>,
+    },
 }
 
 impl TraceData {
     pub fn hart_id(&self) -> u32 {
         match self {
             TraceData::Trace { hart_id, .. } => *hart_id,
-            TraceData::MemoryMapReady(_) | TraceData::NoMemoryMap => 0,
+            TraceData::MemoryMapReady(_)
+            | TraceData::NoMemoryMap
+            | TraceData::MemoryMapUpdate { .. } => 0,
         }
     }
 }
