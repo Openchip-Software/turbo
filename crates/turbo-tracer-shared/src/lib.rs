@@ -11,7 +11,9 @@ pub mod run_id;
 pub mod vmem;
 
 // Allow other crates to easily access these
-pub use metadata::{LibMapping, MemMapInfo, TurboMetadata, TURBO_METADATA_FILE, VDSO_DUMP_FILE};
+pub use metadata::{
+    HostFile, LibMapping, MemMapInfo, TurboMetadata, TURBO_METADATA_FILE, VDSO_DUMP_FILE,
+};
 pub use region_marker::{RoiRtMarker, RoiRtMarkerKind};
 pub use run_id::{RunId, RUN_ID_BYTES};
 

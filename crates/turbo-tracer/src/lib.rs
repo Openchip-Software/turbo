@@ -1733,7 +1733,11 @@ impl TurboTracePlugin {
         let generation = map_generation::next();
         let libs: Vec<turbo_tracer_shared::LibMapping> = SyscallWatch::libs()
             .into_iter()
-            .map(|(path, base_address)| turbo_tracer_shared::LibMapping { path, base_address })
+            .map(|(path, base_address)| turbo_tracer_shared::LibMapping {
+                path,
+                base_address,
+                host_file: None,
+            })
             .collect();
         let metadata = turbo_tracer_shared::TurboMetadata {
             run_id: self.run_id,
