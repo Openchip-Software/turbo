@@ -1881,6 +1881,7 @@ mod tests {
             vlen_bits,
             meminfo: None,
             libs: Vec::new(),
+            map_generation: 1,
         }
         .write_to_workdir(dir)
         .unwrap();

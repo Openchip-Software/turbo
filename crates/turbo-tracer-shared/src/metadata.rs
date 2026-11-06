@@ -75,6 +75,15 @@ pub struct TurboMetadata {
     pub vlen_bits: u32,
     pub meminfo: Option<MemMapInfo>,
     pub libs: Vec<LibMapping>,
+    /// Bumped by the producer on every write of this file (1 for the first).
+    /// Every record-log batch carries the generation that was current when it
+    /// was cut ([`crate::BatchExtras::map_generation`]); a consumer holding
+    /// metadata of generation `g` can resolve every PC of a batch stamped `<= g`.
+    ///
+    /// `0` (absent) in files from older producers, which wrote it once and
+    /// never published updates.
+    #[serde(default)]
+    pub map_generation: u64,
 }
 
 impl TurboMetadata {
@@ -95,5 +104,26 @@ impl TurboMetadata {
         let json = std::fs::read_to_string(workdir.join(TURBO_METADATA_FILE)).ok()?;
         // nosemgrep: deserialization-from-untrusted-source -- our own workdir file; a parse failure is just None
         serde_json::from_str(&json).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_generation_round_trips_and_defaults_to_zero_when_absent() {
+        let written = TurboMetadata {
+            map_generation: 5,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&written).unwrap();
+        let read: TurboMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.map_generation, 5);
+
+        // A file from a producer that predates generations has no such key.
+        let legacy = r#"{ "vlen_bits": 128, "meminfo": null, "libs": [] }"#;
+        let read: TurboMetadata = serde_json::from_str(legacy).unwrap();
+        assert_eq!(read.map_generation, 0);
     }
 }

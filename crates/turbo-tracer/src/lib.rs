@@ -1738,6 +1738,7 @@ impl TurboTracePlugin {
             vlen_bits: u32::from(self.vlenb) * 8,
             meminfo: self.meminfo.clone(),
             libs,
+            map_generation: 0,
         };
         match metadata.write_to_workdir(&self.workdir) {
             Ok(()) => log::info!(

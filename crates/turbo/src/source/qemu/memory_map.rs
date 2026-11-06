@@ -573,6 +573,7 @@ mod tests {
                     base_address,
                 })
                 .collect(),
+            map_generation: 1,
         }
         .write_to_workdir(work_dir)
         .unwrap();

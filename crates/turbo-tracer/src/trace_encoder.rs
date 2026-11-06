@@ -172,6 +172,7 @@ fn writer_loop(
 
         let extras = BatchExtrasRef {
             roi_markers: &roi_markers,
+            map_generation: 0,
         };
         if let Err(e) = record_log.append_batch(&chunk, extras) {
             dlog!(
