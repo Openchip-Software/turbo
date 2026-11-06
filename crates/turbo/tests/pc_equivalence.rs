@@ -156,7 +156,8 @@ turbo_tests!(do_comparison {
 
     /// dlopen: libadd.so is mapped mid-run by an explicit dlopen() in main(),
     /// not by the loader at startup. Exercises the plugin's openat/mmap syscall
-    /// discovery on the live path -- a run-time load rather than a loader-init
-    /// NEEDED map.
+    /// discovery -- a run-time load rather than a loader-init NEEDED map. This
+    /// decodes a finished recording, so the map is already complete; the live
+    /// path, where it must be updated mid-run, is `live_memory_map`.
     linker_flavour_dyn_dlopen => "test_bins/linker_flavours/dyn_dlopen.riscv";
 });
