@@ -37,6 +37,18 @@ use crate::run_id::{RunId, RUN_ID_BYTES};
 pub struct BatchExtras {
     /// ROI R-type markers captured on this hart since the previous batch.
     pub roi_markers: Vec<RoiRtMarker>,
+    /// The memory-map generation in effect when this batch was cut: the
+    /// [`crate::TurboMetadata::map_generation`] of the newest metadata the
+    /// producer had published at that point.
+    ///
+    /// The producer publishes a generation only *after* the metadata naming it
+    /// is on disk, and only before translating code from the object it adds, so
+    /// every PC in this batch belongs to an object listed in metadata of this
+    /// generation or older. A consumer that has applied metadata of at least
+    /// this generation can therefore resolve every PC in the batch; one that
+    /// has not must re-read the metadata first. `0` means "no metadata
+    /// published yet" (only the main binary can be executing).
+    pub map_generation: u64,
 }
 
 /// Borrowed mirror of [`BatchExtras`] for the hot producer path, which already
@@ -49,11 +61,16 @@ pub struct BatchExtras {
 pub struct BatchExtrasRef<'a> {
     /// See [`BatchExtras::roi_markers`].
     pub roi_markers: &'a [RoiRtMarker],
+    /// See [`BatchExtras::map_generation`].
+    pub map_generation: u64,
 }
 
 impl<'a> BatchExtrasRef<'a> {
     /// An empty set of side-channels, for producers and tests that ship none.
-    pub const EMPTY: Self = Self { roi_markers: &[] };
+    pub const EMPTY: Self = Self {
+        roi_markers: &[],
+        map_generation: 0,
+    };
 }
 
 impl Default for BatchExtrasRef<'_> {
@@ -83,7 +100,7 @@ pub const TRBOLOG_MAGIC: [u8; 8] = *b"TRBOLOG1";
 /// as an absurd "version" -- a few hundred, or whatever that record's length
 /// was -- and is refused by the check below rather than mis-parsed. Which is
 /// why the magic did not need a new generation to introduce it.
-pub const RECORD_LOG_FORMAT_VERSION: u32 = 3;
+pub const RECORD_LOG_FORMAT_VERSION: u32 = 4;
 
 /// Width of the little-endian `u32` length prefix that introduces every framed
 /// record. Named because the writer reserves exactly this much room ahead of
@@ -822,6 +839,7 @@ mod tests {
             &trace,
             BatchExtrasRef {
                 roi_markers: &markers,
+                map_generation: 7,
             },
         )
         .unwrap();
@@ -829,6 +847,7 @@ mod tests {
             trace_data: trace.clone(),
             extras: BatchExtras {
                 roi_markers: markers.clone(),
+                map_generation: 7,
             },
         })
         .unwrap();
@@ -869,6 +888,8 @@ mod tests {
                     };
                     assert_eq!(key(roi_markers), key(owned_markers), "record {record}");
                     assert_eq!(key(roi_markers), key(&markers), "record {record}");
+                    assert_eq!(borrowed_extras.map_generation, 7, "record {record}");
+                    assert_eq!(owned_extras.map_generation, 7, "record {record}");
                 }
                 _ => panic!("record {record} is not a Batch: {b:?} / {o:?}"),
             }
@@ -938,6 +959,7 @@ mod tests {
             trace_data: vec![9, 8, 7, 6],
             extras: BatchExtras {
                 roi_markers: vec![sample_marker()],
+                ..Default::default()
             },
         })
         .unwrap();
@@ -1055,6 +1077,7 @@ mod tests {
             trace_data: (0..=255u8).cycle().take(8192).collect(),
             extras: BatchExtras {
                 roi_markers: vec![sample_marker()],
+                ..Default::default()
             },
         };
         let tmp = std::env::temp_dir().join("turbo_frame_bytes_match.log");
@@ -1082,6 +1105,7 @@ mod tests {
             trace_data: vec![1, 2, 3, 4, 5],
             extras: BatchExtras {
                 roi_markers: vec![sample_marker()],
+                ..Default::default()
             },
         };
         let framed = frame_record(&record);
@@ -1296,6 +1320,7 @@ mod tests {
             trace_data: trace_data.clone(),
             extras: BatchExtras {
                 roi_markers: roi_markers.clone(),
+                map_generation: 7,
             },
         })
         .unwrap();
@@ -1310,6 +1335,7 @@ mod tests {
             &trace_data,
             BatchExtrasRef {
                 roi_markers: &roi_markers,
+                map_generation: 7,
             },
         )
         .unwrap();
