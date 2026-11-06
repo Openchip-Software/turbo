@@ -43,6 +43,10 @@ pub struct MemoryMap {
     /// for a statically-linked binary) and the vDSO (absent if the target or
     /// QEMU build has none).
     pub objects: Vec<ObjectMapping>,
+    /// The metadata generation this layout was built from (see
+    /// [`turbo_tracer_shared::TurboMetadata::map_generation`]): every trace
+    /// batch stamped with this generation or older resolves against it.
+    pub generation: u64,
 }
 
 impl MemoryMap {
@@ -117,6 +121,7 @@ impl MemoryMap {
         // Taken before `metadata` is destructured below; this is the run the
         // returned map describes, which the record logs must agree with.
         let metadata_run_id = metadata.run_id;
+        let generation = metadata.map_generation;
 
         // Before the VLEN check below, deliberately: no meminfo means the plugin
         // never saw a vCPU init, i.e. the guest never started, and then every
@@ -209,6 +214,7 @@ impl MemoryMap {
             run_id: metadata_run_id,
             main_binary_base,
             objects,
+            generation,
         })
     }
 }

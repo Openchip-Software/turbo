@@ -269,6 +269,7 @@ impl HartLogReader {
                         message_id: *message_id,
                         roi_markers: extras.roi_markers,
                         hart_id: self.hart_id,
+                        map_generation: extras.map_generation,
                     });
                     *message_id += 1;
                     batches += 1;
