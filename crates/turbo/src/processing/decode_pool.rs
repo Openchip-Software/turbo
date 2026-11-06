@@ -59,6 +59,10 @@ pub struct DecodeJob {
     pub hart_id: u32,
     pub trace_data: Vec<u8>,
     pub roi_markers: Vec<RoiRtMarker>,
+    /// The program image this window must be decoded against: the one current
+    /// when the job was routed, so it includes every object the window's
+    /// `map_generation` needs. Usually the same `Arc` as the previous job's.
+    pub modules: std::sync::Arc<processing::enricher::Modules>,
 }
 
 /// What a worker hands back once its channel closes.
@@ -87,11 +91,6 @@ pub struct WorkerOutput {
 /// Each hart needs its own enricher: the `TraceEmitter` is initialized once with
 /// the hart id, and instruction counters / region stacks are per hart.
 pub struct EnricherFactory {
-    /// The decoders and symbol resolvers, built once and shared by every hart
-    /// — see [`Modules`](processing::enricher::Modules). This used to be
-    /// rebuilt inside each `Enricher`, duplicating a full decode table and
-    /// DWARF parse per worker.
-    pub modules: std::sync::Arc<processing::enricher::Modules>,
     pub workdir: Option<std::path::PathBuf>,
     pub source_dirs: Vec<std::path::PathBuf>,
     pub shared_trace: Option<std::sync::Arc<Mutex<processing::enricher::SharedTrace>>>,
@@ -110,8 +109,14 @@ pub struct EnricherFactory {
 }
 
 impl EnricherFactory {
-    pub fn build(&self, hart_id: u32) -> Enricher {
-        let mut e = Enricher::with_modules(self.modules.clone());
+    /// `modules` is the program image current for this hart's first window,
+    /// which may have grown since the factory was built.
+    pub fn build(
+        &self,
+        hart_id: u32,
+        modules: std::sync::Arc<processing::enricher::Modules>,
+    ) -> Enricher {
+        let mut e = Enricher::with_modules(modules);
         if let Some(ref wd) = self.workdir {
             e = e.with_output_dir(wd.clone());
         }
@@ -201,6 +206,7 @@ pub fn run_worker(
             hart_id,
             trace_data,
             roi_markers,
+            modules,
         } = job;
         if trace_data.is_empty() {
             continue;
@@ -273,8 +279,9 @@ pub fn run_worker(
                 worker_index,
                 hart_id
             );
-            ctx.factory.build(hart_id)
+            ctx.factory.build(hart_id, modules.clone())
         });
+        enricher.update_modules(modules);
 
         ctx.data_processor
             .decode_into(decoder, &trace_data, |batch| {
