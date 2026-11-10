@@ -114,12 +114,15 @@ pub const BBT_ADDR_BITS: u32 = 2 * BBT_ADDR_HALF_BITS;
 #[repr(u32)]
 pub enum MemGroupKind {
     /// One value: the base address `x[rs1]`. The consumer derives the range.
+    /// Zero values: no element was accessed (see [`MemGroupKind::accepts_len`]).
     Base = 0,
     /// Two values: base address, then the stride `x[rs2]`, wrapped to
-    /// [`BBT_ADDR_BITS`] and to be sign-extended by the consumer.
+    /// [`BBT_ADDR_BITS`] and to be sign-extended by the consumer. Zero values:
+    /// no element was accessed, as for [`MemGroupKind::Base`].
     BaseStride = 1,
     /// `n` values, each already cache-line aligned: the complete, deduplicated
-    /// set of lines this instruction touched. Emitted for indexed
+    /// set of lines this instruction touched -- active elements only, so a
+    /// masked gather's inactive index lanes never appear. Emitted for indexed
     /// (gather/scatter) ops, whose footprint no offline derivation can recover.
     Lines = 2,
 }
@@ -135,8 +138,20 @@ impl MemGroupKind {
         }
     }
 
-    /// The fixed number of address values this kind carries, or `None` when it
-    /// is variable (`Lines`).
+    /// Whether a group of this kind may carry `len` values: its fixed length,
+    /// or zero for any kind. A zero-length group means the instruction executed
+    /// but accessed no element (`vl = 0`, or masked with no active element), so
+    /// its address registers were never dereferenced and are not captured --
+    /// they routinely hold garbage that is not an address at all.
+    pub const fn accepts_len(self, len: u32) -> bool {
+        match self.fixed_len() {
+            Some(fixed) => len == fixed || len == 0,
+            None => true,
+        }
+    }
+
+    /// The fixed number of address values this kind carries when the
+    /// instruction accessed memory, or `None` when it is variable (`Lines`).
     pub const fn fixed_len(self) -> Option<u32> {
         match self {
             Self::Base => Some(1),

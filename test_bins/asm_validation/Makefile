@@ -36,7 +36,8 @@ MEMORY_SRCS := \
 	memory/vindexed_vl_dedup \
 	memory/vleff_trim \
 	memory/membench_loads \
-	memory/membench_stores
+	memory/membench_stores \
+	memory/vmask_inactive_garbage
 
 MIXED_SRCS := \
 	mixed/stream_triad \
@@ -127,6 +128,9 @@ $(OUTPUT_DIR)/membench_loads.riscv: memory/membench_loads.S | $(OUTPUT_DIR)
 	$(CC) $(ARCH) $(CFLAGS) $< -o $@
 
 $(OUTPUT_DIR)/membench_stores.riscv: memory/membench_stores.S | $(OUTPUT_DIR)
+	$(CC) $(ARCH) $(CFLAGS) $< -o $@
+
+$(OUTPUT_DIR)/vmask_inactive_garbage.riscv: memory/vmask_inactive_garbage.S | $(OUTPUT_DIR)
 	$(CC) $(ARCH) $(CFLAGS) $< -o $@
 
 $(OUTPUT_DIR)/vzvbb_ops.riscv: vector_arithmetic/vzvbb_ops.S | $(OUTPUT_DIR)

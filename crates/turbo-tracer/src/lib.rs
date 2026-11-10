@@ -283,6 +283,45 @@ fn read_base(per_vcpu_data: &VCPUArray<PerVCPUData>, vcpu_idx: VCPUIndex, reg: u
         })
 }
 
+/// Read `v0` into `out`, for a masked memory op at `pc`.
+fn read_mask_into(data: &mut PerVCPUData, pc: u64, out: &mut Vec<u8>) {
+    assert!(
+        data.read_vreg_into(0, out),
+        "masked vector memory op at PC {pc:#x}: could not read v0, so which of its \
+         elements were accessed is unknown. Does this QEMU expose v0..v31 through \
+         the plugin API?"
+    );
+}
+
+/// Whether this execution of the non-indexed `op` accessed no element: `vl = 0`,
+/// or masked with no active element among the first `vl`. Reads `v0` only for a
+/// masked op with `vl > 0`, so the unmasked hot path stays GP-reads only.
+fn accesses_nothing(
+    per_vcpu_data: &VCPUArray<PerVCPUData>,
+    shadow: VtypeShadow,
+    vcpu_idx: VCPUIndex,
+    op: &VecMemOp,
+    pc: u64,
+) -> bool {
+    if !op.uses_vl() {
+        return false;
+    }
+    let vl = TurboTracePlugin::sb_get(shadow.vl, vcpu_idx);
+    if vl == 0 || !op.masked {
+        return vl == 0;
+    }
+    // SAFETY: QEMU guarantees vcpu_idx callbacks run only on that vCPU's thread.
+    let Some(data) = (unsafe { per_vcpu_data.get_mut(vcpu_idx) }) else {
+        return false;
+    };
+    let mut mask = std::mem::take(&mut data.mask_buf);
+    mask.clear();
+    read_mask_into(data, pc, &mut mask);
+    let nothing = op.accesses_nothing(vl, &mask);
+    data.mask_buf = mask;
+    nothing
+}
+
 // ---------------------------------------------------------------------------
 // Raw FFI for GLib functions used by fast register reads.
 // These are pub(crate) in qemu_plugin, so we declare them ourselves.
@@ -964,6 +1003,8 @@ struct PerVCPUData {
     /// Cache lines an indexed memory op touched, likewise scratch. Kept sorted
     /// and deduplicated by the expansion, so it is also the emitted order.
     line_buf: Vec<u64>,
+    /// `v0`'s bytes for a masked memory op, likewise scratch.
+    mask_buf: Vec<u8>,
 }
 
 // SAFETY: PerVCPUData is only accessed by its owning vCPU thread (via VCPUArray).
@@ -1000,6 +1041,7 @@ impl PerVCPUData {
             read_buf,
             index_buf: Vec::new(),
             line_buf: Vec::new(),
+            mask_buf: Vec::new(),
         }
     }
 
@@ -2509,10 +2551,22 @@ impl HasCallbacks for TurboTracePlugin {
                         let rs1 = op.rs1;
                         insn.register_execute_callback_flags(
                             move |vcpu_idx| {
-                                let base = read_base(&per_vcpu_data_mem, vcpu_idx, rs1, mem_pc);
+                                // An op that accesses nothing leaves `x[rs1]` free
+                                // to hold anything: send the empty group instead.
+                                let values: &[u64] = if accesses_nothing(
+                                    &per_vcpu_data_mem,
+                                    shadow,
+                                    vcpu_idx,
+                                    &op,
+                                    mem_pc,
+                                ) {
+                                    &[]
+                                } else {
+                                    &[read_base(&per_vcpu_data_mem, vcpu_idx, rs1, mem_pc)]
+                                };
                                 // SAFETY: vcpu_idx callbacks run only on that vCPU's thread.
                                 if let Some(encoder) = unsafe { encoders_mem.get_mut(vcpu_idx) } {
-                                    encoder.record_mem_group(MemGroupKind::Base, &[base]);
+                                    encoder.record_mem_group(MemGroupKind::Base, values);
                                 }
                             },
                             qemu_plugin::sys::qemu_plugin_cb_flags::QEMU_PLUGIN_CB_R_REGS,
@@ -2525,14 +2579,24 @@ impl HasCallbacks for TurboTracePlugin {
                         let (rs1, rs2) = (op.rs1, op.rs2);
                         insn.register_execute_callback_flags(
                             move |vcpu_idx| {
-                                let base = read_base(&per_vcpu_data_mem, vcpu_idx, rs1, mem_pc);
-                                let stride = read_base(&per_vcpu_data_mem, vcpu_idx, rs2, mem_pc)
-                                    & ((1 << BBT_ADDR_BITS) - 1);
+                                let values: &[u64] = if accesses_nothing(
+                                    &per_vcpu_data_mem,
+                                    shadow,
+                                    vcpu_idx,
+                                    &op,
+                                    mem_pc,
+                                ) {
+                                    &[]
+                                } else {
+                                    let base = read_base(&per_vcpu_data_mem, vcpu_idx, rs1, mem_pc);
+                                    let stride =
+                                        read_base(&per_vcpu_data_mem, vcpu_idx, rs2, mem_pc)
+                                            & ((1 << BBT_ADDR_BITS) - 1);
+                                    &[base, stride]
+                                };
+                                // SAFETY: as above.
                                 if let Some(encoder) = unsafe { encoders_mem.get_mut(vcpu_idx) } {
-                                    encoder.record_mem_group(
-                                        MemGroupKind::BaseStride,
-                                        &[base, stride],
-                                    );
+                                    encoder.record_mem_group(MemGroupKind::BaseStride, values);
                                 }
                             },
                             qemu_plugin::sys::qemu_plugin_cb_flags::QEMU_PLUGIN_CB_R_REGS,
@@ -2581,6 +2645,14 @@ impl HasCallbacks for TurboTracePlugin {
                                     vreg += 1;
                                 }
 
+                                // A masked gather/scatter's inactive index lanes
+                                // hold stale data, often FP bit patterns: `v0`
+                                // decides which lanes are addresses at all.
+                                let mut mask = std::mem::take(&mut data.mask_buf);
+                                mask.clear();
+                                if op.masked {
+                                    read_mask_into(data, mem_pc, &mut mask);
+                                }
                                 let mut lines = std::mem::take(&mut data.line_buf);
                                 let ok = indexed_lines(
                                     base,
@@ -2588,8 +2660,10 @@ impl HasCallbacks for TurboTracePlugin {
                                     op.width_bits,
                                     seg_bytes,
                                     vl,
+                                    op.masked.then_some(&mask[..]),
                                     &mut lines,
                                 );
+                                data.mask_buf = mask;
                                 assert!(
                                     ok,
                                     "vector memory op at PC {mem_pc:#x}: read {} index byte(s) \
