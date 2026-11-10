@@ -44,7 +44,9 @@ fn simulate(tag: &str, kernel: &str, config: CacheConfig) -> (TestRun, SimSummar
         &format!("cache_sim_{tag}"),
         format!("test_bins/asm_validation/bins/{kernel}.riscv"),
     )
-    .run();
+    // `record`, not `run`: a `run` captures addresses only under `--cache-sim`,
+    // and these tests simulate the trace themselves.
+    .record();
     let vlenb = u64::from(
         turbo_tracer_shared::TurboMetadata::read_from_workdir(&run.dir)
             .expect("the run must have written its metadata")
@@ -172,6 +174,45 @@ fn indexed_ops_are_one_call_each_and_reuse_is_a_hit() {
         s.counts.l1_misses, 20,
         "20 distinct lines in total: the folded op's line is one of the 20"
     );
+}
+
+/// Ops that access nothing -- inactive gather lanes, every element masked off,
+/// `vl = 0` -- with garbage (cloudsc's stale FP data) in their address
+/// registers. The tracer used to abort on these (the garbage does not fit the
+/// BBT address encoding); see `vmask_inactive_garbage.S`.
+#[test]
+fn inactive_elements_and_vl0_ops_touch_nothing() {
+    // No fixture-CPU gate: vl is 8 at e64 throughout, so every count holds at
+    // any VLEN >= 512.
+    let run = TurboTest::new(
+        "cache_sim_inactive",
+        "test_bins/asm_validation/bins/vmask_inactive_garbage.riscv",
+    )
+    .vlen(1024)
+    .record();
+    let s = simulate_trace_file(&run.trace_log(0), &run.bin, 1024 / 8, MODEL)
+        .expect("the recorded trace must simulate: one group per vector memory op");
+    assert_eq!(
+        s.calls, 9,
+        "every vector memory op still pairs with its own group"
+    );
+    assert_per_pc_sums_to_total(&s);
+
+    // Only the gather's 4 active lanes, each its own line, each cold.
+    assert_eq!(s.counts.l1_misses, 4, "lanes 0, 2, 4, 6 at i * 64");
+    assert_eq!(s.counts.l1_hits, 0);
+    let touched: Vec<Counts> = s
+        .per_pc
+        .values()
+        .copied()
+        .filter(|c| c.lines() > 0)
+        .collect();
+    assert_eq!(
+        touched.len(),
+        1,
+        "only the partially masked gather touches memory"
+    );
+    assert_eq!(touched[0].lines(), 4);
 }
 
 /// The mixed benchmark kernel: the call count is where a silently unrolled

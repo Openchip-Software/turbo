@@ -206,6 +206,12 @@ pub struct MemGroup<'a> {
 }
 
 impl<'a> MemGroup<'a> {
+    /// No values: the instruction accessed no element (see
+    /// [`MemGroupKind::accepts_len`]).
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
     /// The captured 64-bit values, reassembled from their record pairs.
     pub fn values(&self) -> impl Iterator<Item = u64> + 'a {
         let words = self.words;
@@ -235,13 +241,13 @@ impl<'a> MemGroups<'a> {
                  The producer is newer than it."
             )));
         };
-        if let Some(fixed) = kind.fixed_len() {
-            if len != fixed {
-                return Err(RerfError::trace_decoding_failed(format!(
-                    "BBT memory group of kind {kind:?} carries {len} address value(s), \
-                     but that kind is defined as carrying exactly {fixed}."
-                )));
-            }
+        if !kind.accepts_len(len) {
+            let fixed = kind.fixed_len().unwrap_or(0);
+            return Err(RerfError::trace_decoding_failed(format!(
+                "BBT memory group of kind {kind:?} carries {len} address value(s), \
+                 but that kind is defined as carrying exactly {fixed} (or 0 for an \
+                 op that accessed nothing)."
+            )));
         }
         Ok((kind, len))
     }
@@ -790,6 +796,29 @@ mod bbt_tests {
         }
         let err = BbtBatch::new(&dict, &recs).next().unwrap().unwrap_err();
         assert!(format!("{err}").contains("defined as carrying"), "{err}");
+    }
+
+    /// An op that accessed nothing (`vl = 0`, or every element masked off)
+    /// carries an empty group of its own kind: it still pairs with its
+    /// instruction, and carries no address.
+    #[test]
+    fn an_empty_group_means_no_access() {
+        let dict = dict_of(&[(0, 0x1000, &[4, 4, 4])]);
+        let mut recs = records(&[bbt_block(0)]);
+        push_mem_group(&mut recs, MemGroupKind::Base, &[]);
+        push_mem_group(&mut recs, MemGroupKind::BaseStride, &[]);
+        push_mem_group(&mut recs, MemGroupKind::Lines, &[]);
+
+        let block = BbtBatch::new(&dict, &recs).next().unwrap().unwrap();
+        let groups: Vec<_> = block.mem.map(|g| (g.kind, g.is_empty())).collect();
+        assert_eq!(
+            groups,
+            vec![
+                (MemGroupKind::Base, true),
+                (MemGroupKind::BaseStride, true),
+                (MemGroupKind::Lines, true),
+            ]
+        );
     }
 
     /// End to end through `decode_bbt_into`: the dictionary section is ingested

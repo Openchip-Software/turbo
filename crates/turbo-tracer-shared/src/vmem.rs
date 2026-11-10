@@ -116,6 +116,9 @@ pub struct VecMemOp {
     /// width is `SEW` (V spec 7.6 — the mismatch
     /// `test_bins/asm_validation/memory/vindexed_eew_mismatch.S` exists for).
     pub width_bits: u16,
+    /// `vm = 0`: element `i` is accessed only if bit `i` of `v0` is set. Never
+    /// set for whole-register ops, which have no mask (their `vm` must be 1).
+    pub masked: bool,
 }
 
 impl VecMemOp {
@@ -147,6 +150,7 @@ impl VecMemOp {
         );
 
         let nf = ((insn >> 29) & 0x7) as u8 + 1;
+        let vm = (insn >> 25) & 1;
         let mop = (insn >> 26) & 0x3;
         let field20 = ((insn >> 20) & 0x1f) as u8;
         let rs1 = ((insn >> 15) & 0x1f) as u8;
@@ -175,7 +179,25 @@ impl VecMemOp {
             vs2: field20,
             nf,
             width_bits,
+            masked: vm == 0 && mode != VecMemMode::WholeRegister,
         })
+    }
+
+    /// Whether `vl` bounds the elements this op accesses. Everything except the
+    /// whole-register forms, which move `nf * VLEN/8` bytes regardless.
+    pub const fn uses_vl(&self) -> bool {
+        !matches!(self.mode, VecMemMode::WholeRegister)
+    }
+
+    /// Whether this execution accesses no element at all: `vl = 0`, or masked
+    /// with every one of the first `vl` bits of `v0` clear.
+    ///
+    /// Both happen in compiled code -- loop tails, and guarded loads in
+    /// if-converted loops -- and in both the address registers are free to hold
+    /// anything, since nothing dereferences them. `mask` is `v0`'s bytes; it is
+    /// only consulted for a masked op, so an unmasked one can pass `&[]`.
+    pub fn accesses_nothing(&self, vl: u64, mask: &[u8]) -> bool {
+        self.uses_vl() && (vl == 0 || (self.masked && !any_active(mask, vl)))
     }
 
     /// Whether this op writes the `vl` CSR, i.e. is a fault-only-first load.
@@ -229,6 +251,12 @@ impl VecMemOp {
     /// requested: the elements at and past the fault are never accessed, so
     /// they are not part of the footprint. The tracer captures that value (see
     /// [`VecMemOp::writes_vl`]) and the consumer applies it to the ff itself.
+    ///
+    /// A *partially* masked op is expanded as if unmasked: an over-approximation
+    /// (lines between active elements), never a missed line, and it keeps the
+    /// trace free of `v0`. An op that accessed nothing at all is the one masked
+    /// case that is exact: the tracer sends an empty group for it (see
+    /// [`VecMemOp::accesses_nothing`]) and the consumer passes `vl = 0` here.
     pub fn segments(
         &self,
         base: u64,
@@ -340,10 +368,13 @@ impl Iterator for Segments {
 ///   [`VecMemOp::segment_bytes`].
 ///
 /// Indices are unsigned and added to the base modulo the address width, per V
-/// spec 7.6. Elements masked off by `vm = 0` are *not* excluded: reading `v0`
-/// would double the register reads on every masked op, and the result is a
-/// superset of the true footprint — an over-count in a cache model, never a
-/// missing line.
+/// spec 7.6.
+///
+/// `mask` is `v0`'s bytes for a masked (`vm = 0`) op, `None` for an unmasked
+/// one. Masked-off elements are skipped: they are never accessed, and their
+/// index lanes routinely hold stale data -- often FP bit patterns -- so
+/// `base + index` for them is not an address at all, let alone one that fits
+/// the trace encoding.
 ///
 /// Returns `false` if `index_bytes` is too short for `vl` elements, which means
 /// the register read came up short and the line set would be silently partial.
@@ -353,6 +384,7 @@ pub fn indexed_lines(
     index_bits: u16,
     segment_bytes: u64,
     vl: u64,
+    mask: Option<&[u8]>,
     out: &mut Vec<u64>,
 ) -> bool {
     out.clear();
@@ -362,6 +394,9 @@ pub fn indexed_lines(
         return false;
     }
     for i in 0..vl as usize {
+        if mask.is_some_and(|m| !lane_active(m, i as u64)) {
+            continue;
+        }
         let mut idx = [0u8; 8];
         idx[..stride].copy_from_slice(&index_bytes[i * stride..(i + 1) * stride]);
         let addr = base.wrapping_add(u64::from_le_bytes(idx));
@@ -370,6 +405,24 @@ pub fn indexed_lines(
     out.sort_unstable();
     out.dedup();
     true
+}
+
+/// Whether element `i` is active under mask register bytes `mask` (bit `i` of
+/// `v0`). A lane past the bytes given reads as inactive.
+#[inline(always)]
+pub fn lane_active(mask: &[u8], i: u64) -> bool {
+    mask.get((i / 8) as usize)
+        .is_some_and(|b| b >> (i % 8) & 1 != 0)
+}
+
+/// Whether any of the first `vl` elements is active under `mask`.
+pub fn any_active(mask: &[u8], vl: u64) -> bool {
+    let full = ((vl / 8) as usize).min(mask.len());
+    if mask[..full].iter().any(|&b| b != 0) {
+        return true;
+    }
+    let rem = vl % 8;
+    rem != 0 && mask.get(full).is_some_and(|&b| b & ((1u8 << rem) - 1) != 0)
 }
 
 /// The cache lines a `(address, length)` run covers.
@@ -574,7 +627,7 @@ mod tests {
             .flat_map(|i| i.to_le_bytes())
             .collect();
         let mut out = Vec::new();
-        assert!(indexed_lines(0x1000, &indices, 32, 8, 4, &mut out));
+        assert!(indexed_lines(0x1000, &indices, 32, 8, 4, None, &mut out));
         assert_eq!(out, vec![0x1000]);
 
         // Spread across three lines, out of order, one of them revisited.
@@ -582,7 +635,7 @@ mod tests {
             .iter()
             .flat_map(|i| i.to_le_bytes())
             .collect();
-        assert!(indexed_lines(0x1000, &indices, 32, 8, 4, &mut out));
+        assert!(indexed_lines(0x1000, &indices, 32, 8, 4, None, &mut out));
         assert_eq!(out, vec![0x1000, 0x1040, 0x1080]);
     }
 
@@ -592,7 +645,7 @@ mod tests {
         // index landing 56 bytes into a line spills into the next one.
         let indices: Vec<u8> = [56u16].iter().flat_map(|i| i.to_le_bytes()).collect();
         let mut out = Vec::new();
-        assert!(indexed_lines(0x1000, &indices, 16, 16, 1, &mut out));
+        assert!(indexed_lines(0x1000, &indices, 16, 16, 1, None, &mut out));
         assert_eq!(out, vec![0x1000, 0x1040]);
     }
 
@@ -605,10 +658,10 @@ mod tests {
         let bytes = [0x40u8, 0x00, 0x80, 0x00];
         let mut out = Vec::new();
         // As e16: two indices, 0x0040 and 0x0080.
-        assert!(indexed_lines(0x1000, &bytes, 16, 8, 2, &mut out));
+        assert!(indexed_lines(0x1000, &bytes, 16, 8, 2, None, &mut out));
         assert_eq!(out, vec![0x1040, 0x1080]);
         // As e32: one index, 0x0080_0040 -- a different address entirely.
-        assert!(indexed_lines(0x1000, &bytes, 32, 8, 1, &mut out));
+        assert!(indexed_lines(0x1000, &bytes, 32, 8, 1, None, &mut out));
         assert_eq!(out, vec![0x1000 + 0x0080_0040]);
     }
 
@@ -617,7 +670,7 @@ mod tests {
         // Two elements' worth of bytes, four elements asked for: reporting the
         // two lines it could see would silently understate the footprint.
         let mut out = Vec::new();
-        assert!(!indexed_lines(0x1000, &[0; 8], 32, 8, 4, &mut out));
+        assert!(!indexed_lines(0x1000, &[0; 8], 32, 8, 4, None, &mut out));
     }
 
     #[test]
@@ -634,5 +687,57 @@ mod tests {
         );
         // A zero-length run touches nothing -- `vlm.v` at vl=0, say.
         assert_eq!(lines_of(0x1000, 0).count(), 0);
+    }
+
+    #[test]
+    fn masked_off_index_lanes_are_not_addresses() {
+        // Lane 1's index is an FP bit pattern, as cloudsc leaves behind; only
+        // lane 0 is active, so it must not reach the line set.
+        let mut idx = Vec::new();
+        idx.extend_from_slice(&0x40u64.to_le_bytes());
+        idx.extend_from_slice(&0x42d6_bcc4_1e90_0000u64.to_le_bytes());
+        let mut out = Vec::new();
+        assert!(indexed_lines(
+            0x1000,
+            &idx,
+            64,
+            8,
+            2,
+            Some(&[0b01]),
+            &mut out
+        ));
+        assert_eq!(out, vec![0x1040]);
+        // Unmasked, both lanes count (the pre-existing behaviour).
+        assert!(indexed_lines(0x1000, &idx, 64, 8, 2, None, &mut out));
+        assert_eq!(out.len(), 2);
+        // Every lane off: nothing.
+        assert!(indexed_lines(0x1000, &idx, 64, 8, 2, Some(&[0]), &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn any_active_honours_vl() {
+        assert!(!any_active(&[], 0));
+        assert!(!any_active(&[0b1000_0000], 7));
+        assert!(any_active(&[0b1000_0000], 8));
+        assert!(any_active(&[0, 0b1], 9));
+        assert!(!any_active(&[0, 0b10], 9));
+        assert!(!any_active(&[0xff], 0));
+    }
+
+    #[test]
+    fn accesses_nothing_covers_vl0_and_all_masked() {
+        // vle64.v v4, (t5)           unmasked
+        let um = VecMemOp::decode(enc(0b000_0111, 0, 0, 0, 30, 0b111) | 1 << 25).unwrap();
+        // vle64.v v4, (t5), v0.t     masked
+        let m = VecMemOp::decode(enc(0b000_0111, 0, 0, 0, 30, 0b111)).unwrap();
+        assert!(!um.masked && m.masked);
+        assert!(um.accesses_nothing(0, &[]));
+        assert!(!um.accesses_nothing(4, &[]));
+        assert!(m.accesses_nothing(4, &[0b1111_0000]));
+        assert!(!m.accesses_nothing(4, &[0b0000_0100]));
+        // vl1r.v ignores vl: never "nothing".
+        let wr = VecMemOp::decode(enc(0b000_0111, 0, 0, 0b01000, 30, 0b111) | 1 << 25).unwrap();
+        assert!(!wr.masked && !wr.accesses_nothing(0, &[]));
     }
 }

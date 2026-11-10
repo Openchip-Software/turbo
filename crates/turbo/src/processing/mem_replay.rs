@@ -342,10 +342,16 @@ impl MemReplay {
             // element.
             MemGroupKind::Base | MemGroupKind::BaseStride => {
                 let mut values = group.values();
+                // An empty group: the op executed but accessed no element
+                // (`vl = 0`, or every element masked off), so the tracer did not
+                // capture its address registers. Expand it as the `vl = 0` it is
+                // equivalent to -- the same zero-length footprint an unmasked
+                // `vl = 0` op has always produced, so the models see no change.
+                let vl = if group.is_empty() { 0 } else { self.vl };
                 let base = values.next().unwrap_or(0);
                 let stride = values.next().map_or(0, bbt_sign_extend_addr);
                 let segments = op
-                    .segments(base, stride, self.vl, self.sew_bits, self.vlenb)
+                    .segments(base, stride, vl, self.sew_bits, self.vlenb)
                     .expect(
                         "only an indexed op has no derivable footprint, and it is a Lines group",
                     );
