@@ -213,15 +213,115 @@ pub fn skip_unless_execlog(test: &str) -> bool {
     ))
 }
 
-/// The `QemuRunner` the harness's runs get: the harness passes no
-/// `--env-config`, so it is the one from the default `environment_config.json`
-/// (or the built-in default).
+/// The `QemuRunner` the harness's runs get, built from [`env_config`].
 fn harness_runner() -> QemuRunner {
-    EnvConfig::from_default_location()
-        .ok()
+    QemuRunner::from(env_config().clone())
+}
+
+/// The `environment_config.json` every harness run uses: this machine's
+/// (default location, or the built-in default), except that the tracer plugin
+/// is always [`tracer_plugin`] -- the one built from *this* checkout.
+///
+/// QEMU, its plugin directory and the sysroot belong to the machine, but the
+/// tracer is part of the code under test. Taking it from `$HOME` meant every
+/// checkout on the machine was tested against whichever tracer the user config
+/// happened to name, so a test could fail (or pass) for code it never ran.
+pub fn env_config() -> &'static EnvConfig {
+    static CONFIG: OnceLock<EnvConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut config = EnvConfig::from_default_location()
+            .expect("the machine's environment_config.json parses")
+            .map(|(config, _)| config)
+            .unwrap_or_default();
+        config.turbo_tracer_plugin = Some(tracer_plugin());
+        config
+    })
+}
+
+/// [`env_config`] written to a file, for the `--env-config` every harness
+/// invocation passes. One file per test process: nextest runs each test in its
+/// own process, and they must not race on writing one shared path.
+pub fn env_config_path() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = workspace_root().join("target/test_output/env_configs");
+        std::fs::create_dir_all(&dir).expect("cannot create the env config directory");
+        let path = dir.join(format!("environment_config.{}.json", std::process::id()));
+        env_config()
+            .write_to(&path)
+            .expect("cannot write the harness environment_config.json");
+        path
+    })
+}
+
+/// The tracer plugin the tests load: `TURBO_TEST_TRACER_PLUGIN` if set,
+/// otherwise this workspace's `libturbo_tracer.so` for the profile the tests
+/// were built with, (re)built first if it is missing or older than its sources.
+///
+/// `cargo nextest run` / `cargo test` never build the plugin -- nothing the
+/// tests link depends on the cdylib -- so without this an edit to the tracer
+/// would be tested against the previous build of it. The staleness check is a
+/// directory walk, not a `cargo build` per test process: cargo is only invoked
+/// when something actually changed, and its build lock serialises the test
+/// processes that all notice at once.
+fn tracer_plugin() -> PathBuf {
+    if let Some(path) = std::env::var_os("TURBO_TEST_TRACER_PLUGIN") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.exists(),
+            "TURBO_TEST_TRACER_PLUGIN: no {}",
+            path.display()
+        );
+        return path;
+    }
+    let root = workspace_root();
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|d| root.join(d))
+        .unwrap_or_else(|| root.join("target"));
+    let release = !cfg!(debug_assertions);
+    let plugin = target_dir
+        .join(if release { "release" } else { "debug" })
+        .join("libturbo_tracer.so");
+
+    let built_at = std::fs::metadata(&plugin).and_then(|m| m.modified()).ok();
+    let sources = [
+        "crates/turbo-tracer",
+        "crates/turbo-tracer-shared",
+        "Cargo.lock",
+        "Cargo.toml",
+    ];
+    let stale = built_at.is_none_or(|built| {
+        sources
+            .iter()
+            .any(|s| newest_mtime(&root.join(s)).is_some_and(|m| m > built))
+    });
+    if stale {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.current_dir(&root)
+            .args(["build", "-p", "turbo-tracer"])
+            .env("CARGO_TARGET_DIR", &target_dir);
+        if release {
+            cmd.arg("--release");
+        }
+        let status = cmd.status().expect("cannot run cargo to build the tracer");
+        assert!(status.success(), "building turbo-tracer failed: {status}");
+    }
+    assert!(plugin.exists(), "no tracer plugin at {}", plugin.display());
+    plugin
+}
+
+/// The newest modification time of `path`, or of any file beneath it.
+fn newest_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return meta.modified().ok();
+    }
+    std::fs::read_dir(path)
+        .ok()?
         .flatten()
-        .map(|(config, _)| QemuRunner::from(config))
-        .unwrap_or_default()
+        .filter_map(|e| newest_mtime(&e.path()))
+        .max()
 }
 
 /// Report a skip as a no-op pass, or, with `TURBO_TEST_NO_SKIP` set, fail.
@@ -262,7 +362,10 @@ impl TurboTest {
         Self {
             name: name.to_string(),
             bin: test_binary(bin),
-            record: RecordArgs::default(),
+            record: RecordArgs {
+                env_config: Some(env_config_path().to_path_buf()),
+                ..RecordArgs::default()
+            },
             process: ProcessArgs::default(),
             overlap: Overlap::default(),
         }

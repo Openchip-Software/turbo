@@ -109,18 +109,15 @@ fn check_fails_on_missing_qemu() {
 /// QEMU actually ran with, not what turbo meant to ask for.
 #[test]
 fn record_without_a_vlen_runs_at_1024_bits() {
-    use turbo::config::{ConfigFile, EnvConfig};
+    use turbo::config::ConfigFile;
 
     if Path::new("/usr/share/turbo/cpu_config.json").exists() {
         eprintln!("SKIP: a packaged /usr/share/turbo/cpu_config.json would set the VLEN");
         return;
     }
-    // This machine's QEMU and plugin, but a HOME with no cpu_config.json.
+    // This machine's QEMU, this checkout's plugin, but a HOME with no cpu_config.json.
     let home = scratch_home("default_vlen");
-    let env = EnvConfig::from_default_location()
-        .expect("the machine's environment_config.json parses")
-        .map(|(env, _)| env)
-        .unwrap_or_default();
+    let env = crate::harness::env_config();
     env.write_to(&home.join(".config/openchip/environment_config.json"))
         .unwrap();
 
