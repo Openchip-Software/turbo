@@ -4,6 +4,7 @@
 # Ignore .md files in general: LLM output
 **/*.md
 !README.md
+!docs/*.md
 
 # Ignore third-party deps: the riscv-isa checkout is produced by
 # third-party/initialize_dependency.sh, not committed. The script itself is.
