@@ -1,0 +1,7 @@
+CompileFlags:
+  Add:
+    - --target=riscv64-unknown-linux-gnu
+    - -march=rv64gcv
+    - -mabi=lp64d
+    - -I.
+    - -DSOFTMAX_IMPL_OPTIMIZED
