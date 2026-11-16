@@ -24,3 +24,7 @@ test_bins/linker_flavours/libs/
 
 # Ignore the "output" directory of run artifacts
 output/*
+
+# Ignore build outputs of the docs/ examples
+docs/*/*.riscv
+docs/*/*.objdump
