@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/turbo", "crates/turbo-tracer", "crates/turbo-tracer-shared"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 # Minimum supported Rust version, found by building the workspace with each
 # toolchain: 1.88 fails in the qemu-plugin git dependency, which uses

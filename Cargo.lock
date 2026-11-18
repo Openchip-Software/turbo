@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "turbo"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2058,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-tracer"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "env_logger",
  "log",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-tracer-shared"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
  "postcard",
