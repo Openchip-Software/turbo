@@ -77,4 +77,11 @@ assets = [
     ["src/server/assets/*.css", "usr/share/turbo/assets/", "644"],
     ["src/server/assets/*.svg", "usr/share/turbo/assets/", "644"],
     ["src/server/assets/*.png", "usr/share/turbo/assets/", "644"],
+    # Documentation: profiling guide and the softmax example it walks through
+    ["../../docs/profiling_guide.md", "usr/share/doc/turbo/profiling_guide.md", "644"],
+    ["../../docs/images/*.png", "usr/share/doc/turbo/images/", "644"],
+    ["../../docs/softmax/Makefile", "usr/share/turbo/examples/softmax/Makefile", "644"],
+    ["../../docs/softmax/README.md", "usr/share/turbo/examples/softmax/README.md", "644"],
+    ["../../docs/softmax/*.c", "usr/share/turbo/examples/softmax/", "644"],
+    ["../../docs/softmax/*.h", "usr/share/turbo/examples/softmax/", "644"],
 ]
