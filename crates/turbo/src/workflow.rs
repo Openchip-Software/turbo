@@ -650,7 +650,6 @@ pub fn run_perf_workflow_opt(
             enricher
                 .check_mask_stream_exhausted()
                 .map_err(|e| RerfError::trace_decoding_failed(format!("hart {hart_id}: {e:#}")))?;
-            enricher.report_mask_accounting();
             enricher.log_fast_path_stats();
         }
 

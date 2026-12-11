@@ -196,21 +196,14 @@ pub struct Enricher {
     /// Inactive-lane counts received but not yet consumed.
     ///
     /// The `MASK`-record twin of [`vl_pending`](Self::vl_pending): one entry per
-    /// masked vector instruction executed, in execution order, holding the lanes
-    /// `v0` turned off. Pop-fronted by `commit_one` at each class flagged
-    /// [`mask_pops`](crate::common::InsnClass::mask_pops). Unlike the VL queue,
-    /// an underrun here is *normal* rather than an error: a trace recorded with
-    /// the tracer's `mask_capture=off`, or an E-Trace stream, simply never fills
-    /// it, and the op counts as fully active. Leftovers at end of run are the
-    /// desync direction [`check_mask_stream_exhausted`](Self::check_mask_stream_exhausted)
-    /// catches.
+    /// execution of a slot the producer flagged in the block's dictionary
+    /// entry, in execution order, holding the lanes `v0` turned off.
+    /// Pop-fronted by `commit_one` at each flagged slot. The decoder has
+    /// already checked that every block brings exactly one count per flagged
+    /// slot, and a block commits whole within one call, so the queue is empty
+    /// between blocks; [`check_mask_stream_exhausted`](Self::check_mask_stream_exhausted)
+    /// re-checks that at the end as a guard against a consumer bug.
     mask_pending: std::collections::VecDeque<u64>,
-    /// Whether a `MASK`-poppable instruction was ever committed against an
-    /// empty lane queue: a masked op routed with no lane data in flight, i.e. a
-    /// `mask_capture=off` trace (see the routing rule in `commit_block`).
-    /// Reported once at finalization as the reason `vector_elements_inactive`
-    /// is 0 despite masked ops.
-    mask_stream_absent: u64,
     /// ROI runtime markers received but not yet consumed, keyed by PC.
     ///
     /// Like [`vl_pending`](Self::vl_pending), ROI markers arrive batched per
@@ -316,14 +309,6 @@ struct FastPathStats {
     /// metadata; counted here because the BBT path receives them one at a time,
     /// attached to the block that produced them.
     vl_values: u64,
-    /// Masked vector ops executed while their block was committed through a
-    /// memoized segment, so their `MASK` record was never popped (see
-    /// [`mask_pops`](crate::common::InsnClass::mask_pops) and the
-    /// `mask_capture=off` rule in `commit_block`). Only nonzero for a trace
-    /// recorded *without* lane capture; those ops' elements stand at full
-    /// width. `MASK_BYTES_LOST` is the same loss on the consumer's decode side;
-    /// this one is on its memoization side.
-    mask_lanes_lost: u64,
 }
 
 /// Per-batch loop state, shared by both entry points.
@@ -343,9 +328,13 @@ struct LoopCtx {
     /// Inactive-lane counts delivered but not yet claimed, taken from
     /// `Enricher::mask_pending`. A queue rather than a vec-with-cursor: every
     /// consumer pops the front, and a block's counts always commit inside the
-    /// call that received them, so nothing is retained across a batch boundary
-    /// except in the `mask_capture=off` routing rule of `commit_block`.
+    /// call that received them.
     mask_pending: std::collections::VecDeque<u64>,
+    /// The current BBT block's producer-declared `MASK` slots, parallel to its
+    /// PCs (see `BbtBlock::mask_slots`); empty when the block has none, and
+    /// always empty on the E-Trace path, which carries no lane counts. Read by
+    /// `commit_one` with the instruction's index in the block.
+    mask_slots: Vec<bool>,
     /// Per-PC FIFO of ROI runtime markers, taken from `Enricher::marker_pending`.
     markers_by_pc: std::collections::HashMap<u64, std::collections::VecDeque<RoiRtMarker>>,
     /// Run-fixed `SYSTEM_VLEN`, read once per batch.
@@ -412,7 +401,6 @@ impl Enricher {
             vl_tracker: VlTracker::new(),
             vl_pending: Vec::new(),
             mask_pending: std::collections::VecDeque::new(),
-            mask_stream_absent: 0,
             marker_pending: std::collections::HashMap::new(),
             marker_handler: MarkerHandler::new(),
             region_tracker: RegionTracker::new(),
@@ -591,14 +579,14 @@ impl Enricher {
                 ctx.vl_pending.push(vl);
                 self.fast_stats.vl_values += 1;
             }
-            let mut mask_records: u64 = 0;
-            for lanes in block.masks {
-                ctx.mask_pending.push_back(lanes);
-                mask_records += 1;
+            ctx.mask_pending.extend(block.masks);
+            ctx.mask_slots.clear();
+            if block.mask_slot_count > 0 {
+                ctx.mask_slots.extend_from_slice(block.mask_slots);
             }
             self.fast_stats.blocks_seen += 1;
             self.model_block_cache(&block, &ctx)?;
-            self.commit_block(&mut ctx, block.id, block.pcs, mask_records)?;
+            self.commit_block(&mut ctx, block.id, block.pcs)?;
         }
         self.end_batch(ctx)
     }
@@ -652,59 +640,45 @@ impl Enricher {
     /// Commit one BBT block: every memoized segment applied wholesale, everything
     /// else through the per-instruction path.
     ///
-    /// `mask_records` is how many lane counts the trace carried for this
-    /// execution of the block. A block always retires whole, so with lane
-    /// capture on that is exactly the number of gated ops it contains; zero
-    /// with gated ops present means the trace was recorded with
-    /// `mask_capture=off` (see the rule below), and anything else is a
-    /// producer/consumer desync, refused here rather than left to shift every
-    /// later count onto the wrong op. It is passed in rather than derived here
-    /// because the lane counts are queued by the caller alongside the block's
-    /// trailing `vl`.
-    fn commit_block(
-        &mut self,
-        ctx: &mut LoopCtx,
-        id: u32,
-        pcs: &[u64],
-        mask_records: u64,
-    ) -> Result<()> {
+    /// A block with producer-declared `MASK` slots (`ctx.mask_slots`) pops one
+    /// count at each of them, in `commit_one`; the decoder has already checked
+    /// the block brought exactly that many, so nothing here classifies an
+    /// instruction as masked.
+    fn commit_block(&mut self, ctx: &mut LoopCtx, id: u32, pcs: &[u64]) -> Result<()> {
         // A block whose memo could not be built (undecodable PC, straddled
         // function, ...) routes to the per-instruction path, which is always
         // correct.
-        let module_index =
-            self.block_cache
-                .module_index(id, pcs, &self.modules.decoder, &self.modules.resolver);
+        let module_index = self.block_cache.module_index(
+            id,
+            pcs,
+            &ctx.mask_slots,
+            &self.modules.decoder,
+            &self.modules.resolver,
+        );
         let Some(module_index) = module_index else {
             self.fast_stats.blocks_unmemoized += 1;
-            return self.commit_window(ctx, pcs);
+            if ctx.mask_slots.is_empty() {
+                return self.commit_window(ctx, pcs);
+            }
+            // Every instruction individually: the run cache's memoized runs
+            // pop nothing, so a flagged slot inside one would strand its
+            // count. Masked blocks that cannot be memoized are rare enough
+            // that skipping the fast path for them costs nothing measurable.
+            for i in 0..pcs.len() {
+                let module_index = self
+                    .modules
+                    .decoder
+                    .find_decoder_index_for(pcs[i])
+                    .ok_or_else(|| {
+                        crate::RerfError::address_not_covered(format!(
+                            "enricher multi-decoder has no ELF data for PC {:#x}",
+                            pcs[i]
+                        ))
+                    })?;
+                self.commit_one(ctx, module_index, pcs, i)?;
+            }
+            return Ok(());
         };
-
-        // `mask_capture=off`: the trace never sends lane counts, but the decode
-        // table still marks a masked op as one that *would* pop (it reads the
-        // `vm` bit, which a trace with capture on pairs with a record). With no
-        // records in flight, `commit_one` pops nothing and leaves the op at full
-        // width either way -- what matters is only that a pop never happens at
-        // all inside a memoized segment, so such a block routes whole, exactly
-        // as it must when the records *are* there (where a segment that skipped
-        // a pop would misattribute every later count). The counter is the
-        // consumer's half of the mask-accounting loss report, alongside
-        // `MASK_BYTES_LOST`.
-        let masked_ops = self.block_cache.block_masked_ops(id);
-        if mask_records == 0 && masked_ops > 0 {
-            self.fast_stats.mask_lanes_lost += masked_ops;
-            return self.commit_window(ctx, pcs);
-        }
-        if mask_records != masked_ops {
-            anyhow::bail!(
-                "BBT block {id} at PC {:#x}: the trace carries {mask_records} MASK \
-                 record(s) for it, but it contains {masked_ops} masked vector op(s). \
-                 Each execution of a masked op must carry exactly one record (or, \
-                 with the tracer's mask_capture=off, none at all); a mismatch means \
-                 the tracer and the decoder disagree on which ops are masked, and \
-                 every inactive-lane count after it would land on the wrong op.",
-                pcs.first().copied().unwrap_or(0),
-            );
-        }
 
         for si in 0..self.block_cache.segment_count(id) {
             let (off, len) = match self.block_cache.segment_kind(id, si) {
@@ -829,6 +803,7 @@ impl Enricher {
             vl_pending,
             vl_index: 0,
             mask_pending: std::mem::take(&mut self.mask_pending),
+            mask_slots: Vec::new(),
             markers_by_pc,
             vlen_bytes,
             cached_func_range: None,
@@ -1322,26 +1297,28 @@ impl Enricher {
                     vlen_bytes,
                 );
 
-                // Pair this execution with its traced mask count, if the class
-                // is one the producer sends a `MASK` for. The pop happens even
-                // when the count is 0 (a masked op with every lane active): what
-                // matters is that the queue stays aligned with the executions.
-                // An empty queue is not an error -- a trace without lane capture
-                // never fills it -- and leaves the op counted at full width.
-                if ins_class.mask_pops() {
-                    if let Some(lanes) = ctx.mask_pending.pop_front() {
-                        // Measured against the VL the producer saw at the op,
-                        // capped at what this execution counts: a masked
-                        // fault-only-first load reports lanes against the
-                        // *requested* vl while the elements here are counted at
-                        // the trimmed one, and `elems - inactive` must not go
-                        // negative. See the `RoiInfo` accounting caveats.
-                        delta.inactive =
-                            crate::common::insn_class::inactive_elems(&ins_class, delta.vl, lanes)
-                                .min(delta.elems);
-                    } else {
-                        self.mask_stream_absent += 1;
-                    }
+                // Pair this execution with its traced mask count if the
+                // producer flagged this slot of the block (on the BBT path
+                // `window` is the block and `index` the slot; the E-Trace path
+                // never has flags). The pop happens even when the count is 0:
+                // what matters is that the queue stays aligned with the slots.
+                if ctx.mask_slots.get(index).copied().unwrap_or(false) {
+                    let Some(lanes) = ctx.mask_pending.pop_front() else {
+                        anyhow::bail!(
+                            "MASK slot at PC {pc:#x} found no lane count queued; the \
+                             decoder checks each block's counts against its flagged \
+                             slots, so this is a consumer bug"
+                        );
+                    };
+                    // Measured against the VL the producer saw at the op,
+                    // capped at what this execution counts: a masked
+                    // fault-only-first load reports lanes against the
+                    // *requested* vl while the elements here are counted at the
+                    // trimmed one, and `elems - inactive` must not go negative.
+                    // See the `RoiInfo` accounting caveats.
+                    delta.inactive =
+                        crate::common::insn_class::inactive_elems(&ins_class, delta.vl, lanes)
+                            .min(delta.elems);
                 }
 
                 // Update statistics (single method call handles all scopes)
@@ -1618,11 +1595,9 @@ impl Enricher {
     /// every lane count the tracer emitted must have been popped by the masked
     /// op it describes.
     ///
-    /// A leftover means the producer sent a count no decoded masked op claimed,
-    /// so every inactive-lane figure after the surplus is off by a step. The
-    /// opposite direction (a masked op with no count) is *not* an error here: a
-    /// `mask_capture=off` or E-Trace stream never fills the queue at all, and is
-    /// reported by [`report_mask_accounting`](Self::report_mask_accounting).
+    /// The decoder already checks this per block, so a leftover here means a
+    /// consumer bug (a flagged slot committed without popping) rather than a
+    /// bad trace.
     pub fn check_mask_stream_exhausted(&self) -> Result<()> {
         if !self.mask_pending.is_empty() {
             let left: Vec<u64> = self.mask_pending.iter().copied().take(8).collect();
@@ -1635,27 +1610,6 @@ impl Enricher {
             );
         }
         Ok(())
-    }
-
-    /// Report, once, why a run that executed masked vector ops has no lane
-    /// data. Silence means either the stream carried lane counts all the way
-    /// (the normal case) or the program never masked anything.
-    ///
-    /// Two independent losses are possible, and both mean
-    /// `vector_elements_inactive` understates: lane capture off (or an E-Trace
-    /// stream) in the producer, and instruction bytes unavailable to the
-    /// consumer's byte-less classification paths (`MASK_BYTES_LOST`).
-    pub fn report_mask_accounting(&self) {
-        if self.mask_stream_absent > 0 {
-            log::warn!(
-                "hart {}: {} masked vector instruction(s) executed with no MASK \
-                 record in flight (trace recorded with mask_capture=off, or \
-                 E-Trace); their elements are counted at full width and \
-                 vector_elements_inactive understates by their inactive lanes.",
-                self.hart_id,
-                self.mask_stream_absent
-            );
-        }
     }
 
     /// Reset all accumulated statistics and state
@@ -1884,5 +1838,119 @@ mod roi_execution_memory_tests {
         let pc = lib_pc(&after).expect("the library's code is resolvable after the update");
         assert_eq!(after.resolver.module_for(pc), Some(before.len()));
         assert_eq!(after.decoder.find_decoder_index_for(pc), Some(before.len()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processing::{BbtDecoder, TraceBatch};
+    use turbo_tracer_shared::bbt::{
+        bbt_block, bbt_mask, bbt_vl, desc_size_byte, encode_block_desc, encode_chunk,
+    };
+
+    /// Decode one BBT chunk for `vmask_carry_merge.riscv` and enrich it,
+    /// returning `(function, vector_elements, vector_elements_inactive)` for
+    /// every function that counted vector elements.
+    fn enrich_carry_merge_chunk(dict: &[u8], records: &[u32]) -> Result<Vec<(String, u64, u64)>> {
+        crate::common::SYSTEM_VLEN.set_bytes(128);
+        let bin =
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
+        let mut enricher = Enricher::new(&ElfMetadata::new(bin))?;
+        let recs: Vec<u8> = records.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let chunk = encode_chunk(dict, &recs);
+        let mut result = Ok(());
+        BbtDecoder::new()
+            .decode_chunk(&chunk, |batch| {
+                if let TraceBatch::Blocks(blocks) = batch {
+                    result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        result?;
+        let mut out: Vec<(String, u64, u64)> = enricher
+            .performance_data()
+            .functions
+            .iter()
+            .filter(|f| f.vector_elements > 0)
+            .map(|f| {
+                (
+                    f.name.to_string(),
+                    f.vector_elements,
+                    f.vector_elements_inactive,
+                )
+            })
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The dictionary for `_start`'s first block (`li`, `vsetvli`, ending the
+    /// block) and the three instructions at `masked_ops` (`vadd.vv v0.t`,
+    /// `vfadd.vv v0.t`, then `vmerge.vvm` from `carry_merge_ops`), with the
+    /// given mask-slot flags on the latter.
+    fn dict(flags: [bool; 3]) -> Vec<u8> {
+        let mut d = Vec::new();
+        encode_block_desc(&mut d, 0, 0x1010c, &[4, 4]);
+        encode_block_desc(&mut d, 1, 0x10130, &flags.map(|f| desc_size_byte(4, f)));
+        d
+    }
+
+    /// The decoder pairs counts with the slots the *producer* flagged and
+    /// never classifies an instruction itself: flag the `vadd` and -- which no
+    /// predicate of its own would call masked -- the `vmerge`, and the counts
+    /// land on exactly those two, leaving the masked `vfadd` between them at
+    /// full width because the producer did not flag it.
+    #[test]
+    fn mask_counts_land_on_the_producer_flagged_slots() {
+        let got = enrich_carry_merge_chunk(
+            &dict([true, false, true]),
+            &[
+                bbt_block(0),
+                bbt_vl(8),
+                bbt_block(1),
+                bbt_mask(3),
+                bbt_mask(5),
+            ],
+        )
+        .expect("a consistent stream enriches");
+        assert_eq!(
+            got,
+            vec![
+                ("carry_merge_ops".to_string(), 8, 5),
+                ("masked_ops".to_string(), 16, 3),
+            ]
+        );
+    }
+
+    /// No flags (a trace recorded with `mask_capture=off`): nothing is
+    /// subtracted anywhere, and nothing is popped or expected.
+    #[test]
+    fn no_flagged_slots_means_no_inactive_counts() {
+        let got =
+            enrich_carry_merge_chunk(&dict([false; 3]), &[bbt_block(0), bbt_vl(8), bbt_block(1)])
+                .expect("a stream without lane capture enriches");
+        assert_eq!(
+            got,
+            vec![
+                ("carry_merge_ops".to_string(), 8, 0),
+                ("masked_ops".to_string(), 16, 0),
+            ]
+        );
+    }
+
+    /// A block that brings fewer counts than it flags is refused at that
+    /// block, before anything is attributed.
+    #[test]
+    fn a_short_block_is_refused() {
+        let err = enrich_carry_merge_chunk(
+            &dict([true, false, true]),
+            &[bbt_block(0), bbt_vl(8), bbt_block(1), bbt_mask(3)],
+        )
+        .expect_err("one count for two flagged slots must fail");
+        assert!(
+            format!("{err:#}").contains("flags 2 instruction"),
+            "{err:#}"
+        );
     }
 }

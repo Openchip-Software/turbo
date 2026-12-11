@@ -146,11 +146,11 @@ pub fn is_masked_compute_vec(insn: u32) -> bool {
 
 /// Where the tracer emits the BBT `MASK` record for an instruction, if at all.
 ///
-/// The single statement of the `MASK` pairing protocol: the producer registers
-/// its callbacks from this, and the consumer pops a record at every execution
-/// of an instruction for which [`mask_gates_lanes`] holds. The two sides
-/// cannot disagree on which instructions carry a record, because the consumer
-/// predicate is defined as "this returns anything but `None`".
+/// The tracer's single decision about the `MASK` protocol: it registers its
+/// callbacks from this *and* flags the same slots in each block's dictionary
+/// entry (`bbt::BBT_DESC_MASK_SLOT`), from which the consumer pairs records.
+/// The consumer never evaluates this itself, so the two cannot disagree on
+/// which instructions carry a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskSite {
     /// No `v0` lane gate: unmasked, a whole-register or mask load/store, a
@@ -167,8 +167,8 @@ pub enum MaskSite {
 
 /// [`MaskSite`] for the instruction word `insn`, given the run's `mem_capture`.
 ///
-/// Never panics on an arbitrary word (the consumer classifies every word of an
-/// executable section): a load/store word with the reserved `mew` bit set is
+/// Never panics on an arbitrary word (the tracer evaluates every instruction it
+/// translates, data included): a load/store word with the reserved `mew` bit set is
 /// refused here rather than handed to [`VecMemOp::decode`], which asserts on it.
 pub fn mask_site(insn: u32, mem_capture: bool) -> MaskSite {
     let opcode = insn & 0x7f;
@@ -192,13 +192,6 @@ pub fn mask_site(insn: u32, mem_capture: bool) -> MaskSite {
     } else {
         MaskSite::None
     }
-}
-
-/// Whether `v0.t` gates the lanes of `insn`, i.e. whether every execution of
-/// it carries exactly one BBT `MASK` record (with lane capture on). Independent
-/// of `mem_capture`, which only moves *where* the record is emitted.
-pub fn mask_gates_lanes(insn: u32) -> bool {
-    mask_site(insn, false) != MaskSite::None
 }
 
 /// Whether an `OP-V` word is one of the ops whose `vm = 0` encoding makes `v0`
@@ -618,7 +611,6 @@ mod tests {
                 MaskSite::None,
                 "{w:#010x} unmasked"
             );
-            assert!(mask_gates_lanes(w));
         }
         assert_eq!(mask_site(vadd_masked, true), MaskSite::Own);
         assert_eq!(mask_site(vadd_masked, false), MaskSite::Own);

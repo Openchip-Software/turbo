@@ -58,22 +58,21 @@
 //!
 //! # `MASK` — the lanes `v0.t` turns off
 //!
-//! A `MASK` record carries the count of *inactive* lanes of the vector
-//! instruction it follows: `vl - popcount(v0[vl-1:0])`, in lanes. It follows
-//! that instruction's `BLOCK` record and is ordered among the block's `MEM`
-//! records exactly like an instruction callback is: it is emitted by a *second*
-//! callback on the instruction — after the one that sends the op's address
-//! group — so a masked memory op's stream order is its `MEM` group first, then
-//! its `MASK`. A masked block terminator (a masked load feeding a branch, say)
-//! is routed through the same deferred callback its predecessor was, which runs
-//! *before* the successor's `BLOCK` record and therefore lands in the right
-//! place. (A masked `vl*ff` would break this ordering; like the ffo-vl caveat,
-//! it survives as a known caveat rather than being chased.) The consumer pops a
-//! `MASK` at the next `vm = 0` vector op it walks — at the *commit* walk, which
-//! every trace has; the `MEM` side of the pairing is walked at the cache
-//! replay, and a trace without `--cache-sim` carries groups but models
-//! nothing. An unmasked op, a whole-register op, and a mask memory op
-//! (`vlm.v`/`vsm.v`, which *are* the `v0` writes) emit none.
+//! A `MASK` record carries the count of *inactive* lanes of one execution of a
+//! masked vector instruction: `vl - popcount(v0[vl-1:0])`, in lanes (0 at
+//! `vl = 0`). It is emitted by an instruction callback, so it sits in the
+//! block's callback region between the `BLOCK` record and any trailing `VL`,
+//! in program order with the block's `MEM` groups; a masked memory op whose
+//! address group is captured emits its group first, then its `MASK`.
+//!
+//! **Which instructions carry one is declared by the producer**, in the block's
+//! dictionary entry: bit 7 of an instruction's size byte
+//! ([`BBT_DESC_MASK_SLOT`]) says "every execution of this instruction carries
+//! exactly one `MASK` record". The consumer pairs records with flagged slots,
+//! in order, and never decides for itself which ops are masked -- so the two
+//! sides cannot disagree about it, and a block whose record count differs from
+//! its flagged-slot count is a corrupt trace, detectable per block. With the
+//! tracer's `mask_capture=off` no slot is flagged and no record is sent.
 //! Like `vl`, 28 bits bound any lane count a configuration can produce.
 //!
 //! `PARTIAL(n)` (a block was entered but only `n` instructions retired, after a
@@ -95,7 +94,20 @@
 /// Leading magic of every BBT chunk. Present so that pointing the BBT decoder at
 /// an E-Trace stream (or vice versa) fails immediately with a clear message
 /// rather than producing plausible nonsense.
-pub const BBT_CHUNK_MAGIC: [u8; 4] = *b"BBT1";
+///
+/// The digit is the format revision. `BBT2` added the [`BBT_DESC_MASK_SLOT`]
+/// flag to dictionary entries; a `BBT1` chunk is refused with a "re-record"
+/// message rather than decoded under rules it was not written for.
+pub const BBT_CHUNK_MAGIC: [u8; 4] = *b"BBT2";
+
+/// Format revision carried by [`BBT_CHUNK_MAGIC`], also stamped into
+/// `turbo_metadata.json` as `bbt_format` by the producer.
+pub const BBT_FORMAT_VERSION: u32 = 2;
+
+/// Flag bit in a dictionary entry's per-instruction size byte: every execution
+/// of this instruction carries exactly one `MASK` record. Instruction sizes are
+/// 2 or 4, so the bit is free. See the `MASK` section of the module docs.
+pub const BBT_DESC_MASK_SLOT: u8 = 0x80;
 
 /// Size of a chunk's header: [`BBT_CHUNK_MAGIC`] plus the two `u32` section
 /// lengths written by [`encode_chunk`].
@@ -359,6 +371,11 @@ pub struct BlockDesc {
     /// Size in bytes of each instruction in the block, in order (2 or 4 on
     /// RISC-V).
     pub insn_sizes: Vec<u8>,
+    /// Per instruction, in the same order: whether every execution of it
+    /// carries one `MASK` record ([`BBT_DESC_MASK_SLOT`] on the wire). Empty
+    /// means no slot is flagged -- the common case, and what a block with no
+    /// masked op (or a run with `mask_capture=off`) decodes to.
+    pub mask_slots: Vec<bool>,
 }
 
 impl BlockDesc {
@@ -373,10 +390,17 @@ impl BlockDesc {
         }
         pcs
     }
+
+    /// Whether instruction `i` of the block carries a `MASK` record.
+    pub fn is_mask_slot(&self, i: usize) -> bool {
+        self.mask_slots.get(i).copied().unwrap_or(false)
+    }
 }
 
 /// Append one dictionary entry to `out`: `id: u32`, `start_pc: u64`,
-/// `n_insns: u16`, then `n_insns` size bytes, all little-endian.
+/// `n_insns: u16`, then `n_insns` size bytes, all little-endian. Each size
+/// byte may carry [`BBT_DESC_MASK_SLOT`]; `insn_sizes` is written as given, so
+/// a caller flags a slot by or-ing the bit in (see [`desc_size_byte`]).
 ///
 /// A block is written the first time it is interned, which is strictly before
 /// any record can name it — so a live-tailing consumer can always resolve an ID
@@ -386,6 +410,14 @@ pub fn encode_block_desc(out: &mut Vec<u8>, id: u32, start_pc: u64, insn_sizes: 
     out.extend_from_slice(&start_pc.to_le_bytes());
     out.extend_from_slice(&(insn_sizes.len() as u16).to_le_bytes());
     out.extend_from_slice(insn_sizes);
+}
+
+/// One dictionary size byte: the instruction's size, flagged with
+/// [`BBT_DESC_MASK_SLOT`] when every execution of it carries a `MASK` record.
+#[inline]
+pub fn desc_size_byte(size: u8, mask_slot: bool) -> u8 {
+    debug_assert!(size & BBT_DESC_MASK_SLOT == 0);
+    size | if mask_slot { BBT_DESC_MASK_SLOT } else { 0 }
 }
 
 /// Decode a run of dictionary entries written by [`encode_block_desc`].
@@ -408,10 +440,31 @@ pub fn decode_block_descs(mut bytes: &[u8]) -> Result<Vec<BlockDesc>, String> {
                 bytes.len() - 14
             ));
         }
+        let raw = &bytes[14..14 + n];
+        let mut insn_sizes = Vec::with_capacity(n);
+        let mut mask_slots = Vec::new();
+        for (i, &byte) in raw.iter().enumerate() {
+            let size = byte & !BBT_DESC_MASK_SLOT;
+            if size != 2 && size != 4 {
+                return Err(format!(
+                    "BBT dictionary entry for id {id}: instruction {i} has size byte \
+                     {byte:#04x}, i.e. size {size}; RISC-V instructions are 2 or 4 bytes, \
+                     and no other flag bits are defined"
+                ));
+            }
+            insn_sizes.push(size);
+            if byte & BBT_DESC_MASK_SLOT != 0 {
+                if mask_slots.is_empty() {
+                    mask_slots.resize(n, false);
+                }
+                mask_slots[i] = true;
+            }
+        }
         out.push(BlockDesc {
             id,
             start_pc,
-            insn_sizes: bytes[14..14 + n].to_vec(),
+            insn_sizes,
+            mask_slots,
         });
         bytes = &bytes[14 + n..];
     }
@@ -450,6 +503,15 @@ pub fn encode_chunk_into(out: &mut Vec<u8>, dict: &[u8], records: &[u8]) {
 pub fn parse_chunk(buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if buf.len() < 12 {
         return Err(format!("BBT chunk too short: {} byte(s)", buf.len()));
+    }
+    if &buf[0..3] == b"BBT" && buf[3] != BBT_CHUNK_MAGIC[3] {
+        return Err(format!(
+            "BBT chunk of format {:?}, but this decoder reads {:?}: the trace was \
+             recorded by a different turbo tracer version. Re-record it with the \
+             tracer that matches this turbo.",
+            String::from_utf8_lossy(&buf[0..4]),
+            String::from_utf8_lossy(&BBT_CHUNK_MAGIC),
+        ));
     }
     if buf[0..4] != BBT_CHUNK_MAGIC {
         return Err(format!(
@@ -604,6 +666,7 @@ mod tests {
             id: 7,
             start_pc: 0x1000,
             insn_sizes: vec![4, 2, 2, 4],
+            mask_slots: vec![],
         };
         assert_eq!(d.pcs(), vec![0x1000, 0x1004, 0x1006, 0x1008]);
     }
@@ -619,6 +682,54 @@ mod tests {
         assert_eq!(descs[0].pcs(), vec![0x1000, 0x1004]);
         assert_eq!(descs[1].pcs(), vec![0x2000]);
         assert!(descs[2].pcs().is_empty());
+    }
+
+    /// The producer's mask-slot flags survive the dictionary and come back per
+    /// instruction, with the sizes unaffected by the flag bit.
+    #[test]
+    fn mask_slot_flags_round_trip() {
+        let mut dict = Vec::new();
+        encode_block_desc(
+            &mut dict,
+            0,
+            0x1000,
+            &[
+                desc_size_byte(4, false),
+                desc_size_byte(4, true),
+                desc_size_byte(2, true),
+            ],
+        );
+        encode_block_desc(&mut dict, 1, 0x2000, &[4, 2]);
+        let descs = decode_block_descs(&dict).unwrap();
+        assert_eq!(descs[0].insn_sizes, vec![4, 4, 2]);
+        assert_eq!(descs[0].mask_slots, vec![false, true, true]);
+        assert_eq!(descs[0].pcs(), vec![0x1000, 0x1004, 0x1008]);
+        assert!(!descs[0].is_mask_slot(0) && descs[0].is_mask_slot(2));
+        assert!(descs[1].mask_slots.is_empty(), "no flag, no allocation");
+        assert!(!descs[1].is_mask_slot(0));
+    }
+
+    /// A size byte that is neither 2 nor 4 once the mask flag is stripped is
+    /// not a RISC-V instruction, and other bits are not defined: refuse rather
+    /// than reconstruct wrong PCs.
+    #[test]
+    fn undefined_size_bytes_are_rejected() {
+        for bad in [0u8, 3, 8, 0x40 | 4, 0x80] {
+            let mut dict = Vec::new();
+            encode_block_desc(&mut dict, 0, 0x1000, &[4, bad]);
+            let err = decode_block_descs(&dict).expect_err("must be rejected");
+            assert!(err.contains("instruction 1"), "{bad:#x}: {err}");
+        }
+    }
+
+    /// A chunk written under an older format revision names its version, so
+    /// the user is told to re-record rather than shown a generic magic error.
+    #[test]
+    fn an_older_format_revision_is_refused_by_name() {
+        let mut chunk = encode_chunk(&[], &[]);
+        chunk[0..4].copy_from_slice(b"BBT1");
+        let err = parse_chunk(&chunk).unwrap_err();
+        assert!(err.contains("BBT1") && err.contains("Re-record"), "{err}");
     }
 
     #[test]

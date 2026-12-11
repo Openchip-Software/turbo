@@ -57,6 +57,10 @@ pub struct BbtDict {
     pc_arena: Vec<u64>,
     /// Where each block's PCs live in `pc_arena`, indexed by dictionary ID.
     blocks: Vec<BlockSpan>,
+    /// Per instruction, parallel to `pc_arena`: whether the producer flagged
+    /// it as carrying one `MASK` record per execution (the dictionary's
+    /// `BBT_DESC_MASK_SLOT`).
+    mask_arena: Vec<bool>,
 }
 
 /// One block's slice of [`BbtDict::pc_arena`]. `u32`/`u16` rather than `usize`
@@ -66,6 +70,9 @@ pub struct BbtDict {
 struct BlockSpan {
     off: u32,
     len: u16,
+    /// How many of the block's instructions carry a `MASK` record, i.e. how
+    /// many records one execution of it must bring.
+    mask_slots: u16,
 }
 
 impl BbtDict {
@@ -73,7 +80,20 @@ impl BbtDict {
         Self {
             pc_arena: Vec::new(),
             blocks: Vec::new(),
+            mask_arena: Vec::new(),
         }
+    }
+
+    /// Block `id`'s per-instruction `MASK` flags (same length as its PCs) and
+    /// how many are set.
+    #[inline(always)]
+    fn mask_slots(&self, id: u32) -> Option<(&[bool], u16)> {
+        let span = *self.blocks.get(id as usize)?;
+        let off = span.off as usize;
+        Some((
+            self.mask_arena.get(off..off + span.len as usize)?,
+            span.mask_slots,
+        ))
     }
 
     /// The PCs block `id` retires, or `None` if no dictionary entry describes it.
@@ -123,11 +143,20 @@ impl BbtDict {
         })?;
         let mut pc = desc.start_pc;
         self.pc_arena.reserve(desc.insn_sizes.len());
-        for &size in &desc.insn_sizes {
+        self.mask_arena.reserve(desc.insn_sizes.len());
+        let mut mask_slots: u16 = 0;
+        for (i, &size) in desc.insn_sizes.iter().enumerate() {
             self.pc_arena.push(pc);
             pc += u64::from(size);
+            let slot = desc.is_mask_slot(i);
+            self.mask_arena.push(slot);
+            mask_slots += u16::from(slot);
         }
-        self.blocks.push(BlockSpan { off, len });
+        self.blocks.push(BlockSpan {
+            off,
+            len,
+            mask_slots,
+        });
         Ok(())
     }
 }
@@ -191,6 +220,14 @@ pub struct BbtBlock<'a> {
     /// the statistics commit, and a trace without `--cache-sim` has no replay
     /// walk at all. Both slice the same region of the record stream.
     pub masks: MaskCounts<'a>,
+    /// Per instruction, parallel to [`BbtBlock::pcs`]: whether it carries one
+    /// of [`BbtBlock::masks`]. Declared by the producer in the block's
+    /// dictionary entry; the decoder has already checked that `masks` yields
+    /// exactly one count per flagged slot, so a consumer pairs the n-th count
+    /// with the n-th flagged instruction and never classifies anything itself.
+    pub mask_slots: &'a [bool],
+    /// How many of [`BbtBlock::mask_slots`] are set (0 for most blocks).
+    pub mask_slot_count: u16,
 }
 
 /// The `MASK` records following one `BLOCK` record, as raw record bytes.
@@ -477,6 +514,25 @@ impl<'a> Iterator for BbtBatch<'a> {
             records: region,
             pos: 0,
         };
+        // The producer declared which slots carry a MASK record; one execution
+        // of the block brings exactly that many. A block always retires whole
+        // (PARTIAL is not emitted), so any other count is a corrupt or
+        // mis-paired stream -- refused here, per block, rather than left to
+        // shift every later count onto the wrong instruction.
+        let (mask_slots, mask_slot_count) = self
+            .dict
+            .mask_slots(id)
+            .expect("a block that resolved its PCs has mask flags");
+        let carried = masks.count();
+        if carried != usize::from(mask_slot_count) {
+            return Some(Err(RerfError::trace_decoding_failed(format!(
+                "BBT block {id} (PC {:#x}) carries {carried} MASK record(s), but its \
+                 dictionary entry flags {mask_slot_count} instruction(s) as carrying one \
+                 per execution. The tracer emits a record exactly at the slots it \
+                 flags, so the stream is corrupt.",
+                pcs[0]
+            ))));
+        }
 
         // Peek the trailing `vl`, if this block ends in a `vsetvl*` or a `vl*ff`.
         let mut vl = None;
@@ -504,6 +560,8 @@ impl<'a> Iterator for BbtBatch<'a> {
             vl,
             mem,
             masks,
+            mask_slots,
+            mask_slot_count,
         }))
     }
 }
@@ -655,13 +713,20 @@ mod bbt_tests {
         push_mem_group, BlockDesc,
     };
 
+    /// A 4-byte instruction flagged as carrying a `MASK` record per execution.
+    const M4: u8 = 4 | turbo_tracer_shared::bbt::BBT_DESC_MASK_SLOT;
+
+    /// A dictionary from `(id, start_pc, size bytes)`, where a size byte may
+    /// carry the mask-slot flag exactly as on the wire (see [`M4`]).
     fn dict_of(entries: &[(u32, u64, &[u8])]) -> BbtDict {
         let mut dict = BbtDict::new();
         for &(id, start_pc, sizes) in entries {
+            let flag = turbo_tracer_shared::bbt::BBT_DESC_MASK_SLOT;
             dict.intern(&BlockDesc {
                 id,
                 start_pc,
-                insn_sizes: sizes.to_vec(),
+                insn_sizes: sizes.iter().map(|b| b & !flag).collect(),
+                mask_slots: sizes.iter().map(|b| b & flag != 0).collect(),
             })
             .expect("entry must intern");
         }
@@ -692,6 +757,7 @@ mod bbt_tests {
                 id: 3,
                 start_pc: 0x1000,
                 insn_sizes: vec![4],
+                mask_slots: vec![],
             })
             .expect_err("a gap must be rejected");
         assert!(format!("{err}").contains("out of order"), "{err}");
@@ -705,6 +771,7 @@ mod bbt_tests {
                 id: 0,
                 start_pc: 0x1000,
                 insn_sizes: vec![],
+                mask_slots: vec![],
             })
             .is_err());
     }
@@ -798,7 +865,7 @@ mod bbt_tests {
     /// group after it, and stopping at a group would drop every count after it.
     #[test]
     fn mask_counts_and_memory_groups_interleave_in_one_region() {
-        let dict = dict_of(&[(0, 0x1000, &[4, 4, 4, 4]), (1, 0x2000, &[4])]);
+        let dict = dict_of(&[(0, 0x1000, &[M4, M4, M4, M4]), (1, 0x2000, &[4])]);
         let mut recs = records(&[bbt_block(0)]);
         // Program order: masked mem op (group then count), masked compute op
         // (count only), another masked mem op, an unmasked mem op, a trailing
@@ -832,12 +899,48 @@ mod bbt_tests {
         assert!(blocks.next().is_none());
     }
 
+    /// The producer's flags reach the block, parallel to its PCs, with their
+    /// count -- the consumer pairs the n-th count with the n-th flagged slot.
+    #[test]
+    fn mask_slots_reach_the_block() {
+        let dict = dict_of(&[(0, 0x1000, &[4, M4, 4, M4]), (1, 0x2000, &[4])]);
+        let recs = records(&[bbt_block(0), bbt_mask(3), bbt_mask(0), bbt_block(1)]);
+        let mut blocks = BbtBatch::new(&dict, &recs);
+        let b0 = blocks.next().unwrap().unwrap();
+        assert_eq!(b0.mask_slots, &[false, true, false, true]);
+        assert_eq!(b0.mask_slot_count, 2);
+        assert_eq!(b0.masks.collect::<Vec<_>>(), vec![3, 0]);
+        let b1 = blocks.next().unwrap().unwrap();
+        assert_eq!(b1.mask_slots, &[false]);
+        assert_eq!(b1.mask_slot_count, 0);
+    }
+
+    /// One record per flagged slot per execution, no more and no less: either
+    /// direction of mismatch is refused at the block it happens in, which is
+    /// what keeps a bad record from shifting every later count.
+    #[test]
+    fn a_mask_count_that_differs_from_the_flagged_slots_is_an_error() {
+        let dict = dict_of(&[(0, 0x1000, &[M4, 4, M4])]);
+        for recs in [
+            records(&[bbt_block(0), bbt_mask(1)]),
+            records(&[bbt_block(0), bbt_mask(1), bbt_mask(2), bbt_mask(3)]),
+        ] {
+            let err = BbtBatch::new(&dict, &recs).next().unwrap().unwrap_err();
+            assert!(format!("{err}").contains("flags 2 instruction"), "{err}");
+        }
+        // And a record in a block that flags nothing.
+        let dict = dict_of(&[(0, 0x1000, &[4])]);
+        let recs = records(&[bbt_block(0), bbt_mask(0)]);
+        let err = BbtBatch::new(&dict, &recs).next().unwrap().unwrap_err();
+        assert!(format!("{err}").contains("flags 0 instruction"), "{err}");
+    }
+
     /// Each cursor may be consumed before, after or not at all relative to the
     /// other without changing what the other yields: they are independent
     /// slices of one region, not one walk sharing a position.
     #[test]
     fn the_mask_and_group_cursors_are_independent() {
-        let dict = dict_of(&[(0, 0x1000, &[4, 4])]);
+        let dict = dict_of(&[(0, 0x1000, &[M4, M4])]);
         let mut recs = records(&[bbt_block(0)]);
         recs.extend(records(&[bbt_mask(2)]));
         push_mem_group(&mut recs, MemGroupKind::Base, &[0x1_0000]);
