@@ -42,6 +42,21 @@ fn function(run: &TestRun, name: &str) -> RoiInfo {
         .unwrap_or_else(|| panic!("no function ROI '{name}'"))
 }
 
+/// The tracer's record of its own settings, and the decoder's reading of it:
+/// `(bbt_format, mask_capture, mem_capture)` from `turbo_metadata.json`, and
+/// `PerformanceData::mask_capture` from the report.
+fn capture_settings(run: &TestRun) -> ((u32, Option<bool>, Option<bool>), Option<bool>) {
+    let meta = run
+        .metadata()
+        .expect("the tracer writes turbo_metadata.json");
+    (
+        (meta.bbt_format, meta.mask_capture, meta.mem_capture),
+        run.perf_data().mask_capture,
+    )
+}
+
+const BBT_FORMAT: u32 = turbo_tracer_shared::bbt::BBT_FORMAT_VERSION;
+
 /// `(vector_elements, vector_elements_inactive)` of function `name`.
 fn elems(run: &TestRun, name: &str) -> (u64, u64) {
     let f = function(run, name);
@@ -128,6 +143,11 @@ fn assert_mem_compute_counts(run: &TestRun, what: &str) {
 fn masked_memory_and_compute_counts_land_on_their_own_ops() {
     let run = run_kernel("mem_compute", "vmask_mem_compute", &[]);
     assert_mem_compute_counts(&run, "mem_capture=on");
+    assert_eq!(
+        capture_settings(&run),
+        ((BBT_FORMAT, Some(true), Some(true)), Some(true)),
+        "the recording says lanes were captured, and the report carries it"
+    );
 }
 
 /// The same kernel with address capture off. The masked load and store have no
@@ -142,6 +162,10 @@ fn masked_memory_counts_survive_mem_capture_off() {
         &["mem_capture=off"],
     );
     assert_mem_compute_counts(&run, "mem_capture=off");
+    assert_eq!(
+        capture_settings(&run),
+        ((BBT_FORMAT, Some(true), Some(false)), Some(true))
+    );
 }
 
 /// With lane capture off no op may report anything -- in particular the
@@ -158,6 +182,12 @@ fn mask_capture_off_reports_no_inactive_lanes() {
         assert_eq!(function(&run, func).vector_elements_inactive, 0, "{func}");
         assert!(inactive_by_pc(&run, func).is_empty(), "{func}");
     }
+    // ...and the report says those zeros are "not recorded", not "nothing
+    // masked".
+    assert_eq!(
+        capture_settings(&run),
+        ((BBT_FORMAT, Some(false), Some(true)), Some(false))
+    );
 }
 
 /// Masked ops at `vl = 0` turn nothing off but still carry their record. The

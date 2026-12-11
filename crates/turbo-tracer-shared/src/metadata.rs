@@ -110,6 +110,22 @@ pub struct TurboMetadata {
     /// never published updates.
     #[serde(default)]
     pub map_generation: u64,
+    /// BBT wire-format revision the trace logs beside this file were written
+    /// in ([`crate::bbt::BBT_FORMAT_VERSION`]). `0` (absent) in files from
+    /// producers that predate the field, whose traces are `BBT1`.
+    #[serde(default)]
+    pub bbt_format: u32,
+    /// Whether the tracer recorded the lanes `v0.t` turns off (its
+    /// `mask_capture` option). `Some(false)` means every inactive-lane counter
+    /// is 0 because nothing was recorded, not because nothing was masked.
+    /// `None` in files from older producers.
+    #[serde(default)]
+    pub mask_capture: Option<bool>,
+    /// Whether the tracer captured vector memory addresses (its `mem_capture`
+    /// option), which a cache simulation needs. `None` in files from older
+    /// producers.
+    #[serde(default)]
+    pub mem_capture: Option<bool>,
 }
 
 impl TurboMetadata {
@@ -151,6 +167,31 @@ mod tests {
         let legacy = r#"{ "vlen_bits": 128, "meminfo": null, "libs": [] }"#;
         let read: TurboMetadata = serde_json::from_str(legacy).unwrap();
         assert_eq!(read.map_generation, 0);
+    }
+
+    /// The trace-format revision and capture settings round-trip, and a file
+    /// from a producer that predates them reads as format 0 with unknown
+    /// capture settings -- never as "capture on".
+    #[test]
+    fn format_and_capture_settings_round_trip_and_default_to_unknown() {
+        let written = TurboMetadata {
+            bbt_format: crate::bbt::BBT_FORMAT_VERSION,
+            mask_capture: Some(false),
+            mem_capture: Some(true),
+            ..Default::default()
+        };
+        let read: TurboMetadata =
+            serde_json::from_str(&serde_json::to_string(&written).unwrap()).unwrap();
+        assert_eq!(read.bbt_format, crate::bbt::BBT_FORMAT_VERSION);
+        assert_eq!(
+            (read.mask_capture, read.mem_capture),
+            (Some(false), Some(true))
+        );
+
+        let legacy = r#"{ "vlen_bits": 128, "meminfo": null, "libs": [] }"#;
+        let read: TurboMetadata = serde_json::from_str(legacy).unwrap();
+        assert_eq!(read.bbt_format, 0);
+        assert_eq!((read.mask_capture, read.mem_capture), (None, None));
     }
 
     #[test]
