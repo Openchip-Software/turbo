@@ -251,6 +251,8 @@ pub struct PluginConfig {
     pub tracer_plugin_path: Option<PathBuf>,
     /// Output file name for the turbo tracer
     pub tracer_output_file: String,
+    /// Extra `key=value` options appended to the tracer's `-plugin` argument.
+    pub tracer_args: Vec<String>,
 
     /// Enable execution log plugin
     pub execlog_enabled: bool,
@@ -266,6 +268,7 @@ impl Default for PluginConfig {
             tracer_enabled: true,
             tracer_plugin_path: None,
             tracer_output_file: "turbo_trace_output.bin".to_string(),
+            tracer_args: Vec::new(),
             execlog_enabled: false,
             plugin_dir: None,
             execlog_output_file: "execlog_out.txt".to_string(),
@@ -368,12 +371,16 @@ fn build_qemu_args(
         // a fault-only-first vector load changed `vl` behind the oracle's back
         // and every guest using one tripped it; that `vl` is captured now
         // too, so a divergence is once again a real bug.
-        let plugin_arg = format!(
+        let mut plugin_arg = format!(
             "{},workdir={},run_id={}",
             plugin_path.display(),
             working_dir.display(),
             run_id
         );
+        for extra in &plugin_config.tracer_args {
+            plugin_arg.push(',');
+            plugin_arg.push_str(extra);
+        }
 
         args.push("-plugin".to_string());
         args.push(plugin_arg);
@@ -544,6 +551,12 @@ impl QemuRunner {
     /// forward the host's environment to the guest by default.
     pub fn with_guest_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.guest_env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Append a `key=value` option to the tracer plugin's argument string.
+    pub fn with_tracer_arg(mut self, arg: impl Into<String>) -> Self {
+        self.plugin_config.tracer_args.push(arg.into());
         self
     }
 
@@ -975,6 +988,32 @@ mod tests {
         // The plugin has never parsed a socket_path key: trace data is appended
         // to an on-disk record log, so passing one would be silently ignored noise.
         assert!(!plugin_arg.contains("socket_path"));
+    }
+
+    /// `--tracer-arg` options land at the end of the tracer's argument string,
+    /// comma-separated like the built-in ones, in the order given.
+    #[test]
+    fn build_qemu_args_appends_tracer_args() {
+        let plugin_config = PluginConfig {
+            tracer_plugin_path: Some(PathBuf::from("/tmp/libturbo_tracer.so")),
+            tracer_args: vec!["mem_capture=off".into(), "mask_capture=on".into()],
+            ..Default::default()
+        };
+        let args = build_qemu_args(
+            &CpuConfig::default(),
+            &PathConfig::default(),
+            &plugin_config,
+            Path::new("/tmp/turbo-output"),
+            RunId::parse(&format!("run_{:016x}", 0x1d)).unwrap(),
+            &[],
+        )
+        .unwrap();
+        let plugin_idx = args.iter().position(|arg| arg == "-plugin").unwrap();
+        assert!(
+            args[plugin_idx + 1].ends_with(",mem_capture=off,mask_capture=on"),
+            "{}",
+            args[plugin_idx + 1]
+        );
     }
 
     /// With no `--vlen` and no `vlen` configured, QEMU is asked for 1024 bits:

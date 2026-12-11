@@ -109,6 +109,13 @@ pub struct RecordArgs {
     #[arg(long = "guest-env", value_name = "NAME=VALUE")]
     pub guest_env: Vec<String>,
 
+    /// Extra `key=value` option for the tracer plugin, appended to its QEMU
+    /// `-plugin` argument string; repeatable. E.g. `--tracer-arg
+    /// mem_capture=off`. A test and debugging hook: every option has a
+    /// default the normal workflow relies on.
+    #[arg(long = "tracer-arg", value_name = "KEY=VALUE", hide = true)]
+    pub tracer_args: Vec<String>,
+
     /// Arguments passed to the binary (must come after `--`)
     #[arg(allow_hyphen_values = true)]
     pub args: Vec<String>,
@@ -583,6 +590,7 @@ fn cmd_record(common: CommonArgs, record: RecordArgs) -> anyhow::Result<PathBuf>
             // default (a `None` the runner leaves alone).
             vlen_bits: record.vlen.or(cpu_config.vlen),
             guest_env,
+            tracer_args: record.tracer_args,
         },
     )?;
 
@@ -732,6 +740,7 @@ fn cmd_run(
                 reference_traces: record.reference_traces,
                 vlen_bits,
                 guest_env,
+                tracer_args: record.tracer_args,
                 strict_trace: process.strict_trace,
             },
         )?;
