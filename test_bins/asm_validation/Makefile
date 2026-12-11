@@ -22,7 +22,8 @@ VECTOR_ARITH_SRCS := \
 	vector_arithmetic/vl_variation \
 	vector_arithmetic/vfmul_simple \
 	vector_arithmetic/compute_intensive \
-	vector_arithmetic/vzvbb_ops
+	vector_arithmetic/vzvbb_ops \
+	vector_arithmetic/vmask_carry_merge
 
 MEMORY_SRCS := \
 	memory/vload_store_simple \
@@ -65,6 +66,9 @@ $(OUTPUT_DIR):
 # Pattern rule to build each test
 # Match any source file and extract its path
 $(OUTPUT_DIR)/vfmacc_simple.riscv: vector_arithmetic/vfmacc_simple.S | $(OUTPUT_DIR)
+	$(CC) $(ARCH) $(CFLAGS) $< -o $@
+
+$(OUTPUT_DIR)/vmask_carry_merge.riscv: vector_arithmetic/vmask_carry_merge.S | $(OUTPUT_DIR)
 	$(CC) $(ARCH) $(CFLAGS) $< -o $@
 
 $(OUTPUT_DIR)/vadd_simple.riscv: vector_arithmetic/vadd_simple.S | $(OUTPUT_DIR)

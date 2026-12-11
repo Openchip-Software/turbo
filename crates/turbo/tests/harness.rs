@@ -385,6 +385,13 @@ impl TurboTest {
         self
     }
 
+    /// Pass a `key=value` option to the tracer plugin (`--tracer-arg`), e.g.
+    /// `.tracer_arg("mem_capture=off")`.
+    pub fn tracer_arg(mut self, arg: &str) -> Self {
+        self.record.tracer_args.push(arg.to_string());
+        self
+    }
+
     /// The guest's working directory (`--bin-work-dir`): what relative paths
     /// the guest uses, e.g. in `LD_LIBRARY_PATH`, are relative to.
     pub fn bin_work_dir(mut self, dir: impl Into<PathBuf>) -> Self {

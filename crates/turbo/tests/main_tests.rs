@@ -58,6 +58,7 @@ mod config_cmd;
 mod intensity;
 mod ld_library_path;
 mod live_memory_map;
+mod mask_lanes;
 mod mem_replay;
 mod pc_equivalence;
 mod roi;
