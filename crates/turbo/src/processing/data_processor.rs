@@ -651,8 +651,8 @@ impl DataProcessor {
 mod bbt_tests {
     use super::*;
     use turbo_tracer_shared::bbt::{
-        bbt_addr_hi, bbt_addr_lo, bbt_block, bbt_mem, bbt_vl, encode_block_desc, push_mem_group,
-        BlockDesc,
+        bbt_addr_hi, bbt_addr_lo, bbt_block, bbt_mask, bbt_mem, bbt_vl, encode_block_desc,
+        push_mem_group, BlockDesc,
     };
 
     fn dict_of(entries: &[(u32, u64, &[u8])]) -> BbtDict {
@@ -780,6 +780,81 @@ mod bbt_tests {
         let recs = records(&[bbt_vl(8)]);
         let err = BbtBatch::new(&dict, &recs).next().unwrap().unwrap_err();
         assert!(format!("{err}").contains("no block record"), "{err}");
+    }
+
+    /// The same shape of mistake for the lane counts: a `MASK` is emitted by a
+    /// vector instruction's callback, so it can never precede a block record.
+    #[test]
+    fn a_leading_mask_is_an_error() {
+        let dict = dict_of(&[(0, 0x1000, &[4])]);
+        let recs = records(&[bbt_mask(3)]);
+        let err = BbtBatch::new(&dict, &recs).next().unwrap().unwrap_err();
+        assert!(format!("{err}").contains("no block record"), "{err}");
+    }
+
+    /// `MASK` counts and `MEM` groups interleave in one region, in program
+    /// order. Each cursor must hand out its own kind in that order and step
+    /// over the other's words -- stopping at a `MASK` would silently drop every
+    /// group after it, and stopping at a group would drop every count after it.
+    #[test]
+    fn mask_counts_and_memory_groups_interleave_in_one_region() {
+        let dict = dict_of(&[(0, 0x1000, &[4, 4, 4, 4]), (1, 0x2000, &[4])]);
+        let mut recs = records(&[bbt_block(0)]);
+        // Program order: masked mem op (group then count), masked compute op
+        // (count only), another masked mem op, an unmasked mem op, a trailing
+        // count. Then the block's vl, then a block with no records at all.
+        push_mem_group(&mut recs, MemGroupKind::Base, &[0x1_0000]);
+        recs.extend(records(&[bbt_mask(3)]));
+        recs.extend(records(&[bbt_mask(1)]));
+        push_mem_group(&mut recs, MemGroupKind::BaseStride, &[0x2_0000, 64]);
+        recs.extend(records(&[bbt_mask(0)]));
+        push_mem_group(&mut recs, MemGroupKind::Base, &[0x3_0000]);
+        recs.extend(records(&[bbt_mask(7)]));
+        recs.extend(records(&[bbt_vl(8), bbt_block(1)]));
+
+        let mut blocks = BbtBatch::new(&dict, &recs);
+        let b0 = blocks.next().unwrap().unwrap();
+        assert_eq!(b0.vl, Some(8), "the vl must survive the interleaved region");
+        let counts: Vec<u64> = b0.masks.clone().collect();
+        let groups: Vec<Vec<u64>> = b0.mem.map(|g| g.values().collect()).collect();
+        assert_eq!(counts, vec![3, 1, 0, 7], "counts in program order");
+        assert_eq!(
+            groups,
+            vec![vec![0x1_0000], vec![0x2_0000, 64], vec![0x3_0000]],
+            "no group may be dropped for sitting behind a MASK word"
+        );
+
+        // A block with no records in front of it has neither kind -- and must
+        // not read its successor's region.
+        let b1 = blocks.next().unwrap().unwrap();
+        assert_eq!(b1.masks.clone().count(), 0);
+        assert_eq!(b1.mem.clone().count(), 0);
+        assert!(blocks.next().is_none());
+    }
+
+    /// Each cursor may be consumed before, after or not at all relative to the
+    /// other without changing what the other yields: they are independent
+    /// slices of one region, not one walk sharing a position.
+    #[test]
+    fn the_mask_and_group_cursors_are_independent() {
+        let dict = dict_of(&[(0, 0x1000, &[4, 4])]);
+        let mut recs = records(&[bbt_block(0)]);
+        recs.extend(records(&[bbt_mask(2)]));
+        push_mem_group(&mut recs, MemGroupKind::Base, &[0x1_0000]);
+        recs.extend(records(&[bbt_mask(5)]));
+
+        let block = BbtBatch::new(&dict, &recs).next().unwrap().unwrap();
+        // Masks drained first.
+        let a: Vec<u64> = block.masks.clone().collect();
+        assert_eq!(block.mem.clone().count(), 1, "groups unaffected");
+        // Groups drained first.
+        let b: Vec<Vec<u64>> = block.mem.map(|g| g.values().collect()).collect();
+        assert_eq!(block.masks.clone().count(), 2, "counts unaffected");
+        assert_eq!(a, vec![2, 5]);
+        assert_eq!(b, vec![vec![0x1_0000]]);
+        // Re-walking from a fresh clone yields the same stream again.
+        let again: Vec<u64> = block.masks.collect();
+        assert_eq!(again, a);
     }
 
     /// Address groups belong to the block whose instructions produced them, and
