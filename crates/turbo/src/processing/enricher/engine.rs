@@ -585,21 +585,20 @@ impl Enricher {
         side: BatchSideChannels<'_>,
     ) -> Result<()> {
         let mut ctx = self.begin_batch(&[], side)?;
-        let mut mask_before = ctx.mask_pending.len();
         for block in blocks {
             let block = block?;
             if let Some(vl) = block.vl {
                 ctx.vl_pending.push(vl);
                 self.fast_stats.vl_values += 1;
             }
+            let mut mask_records: u64 = 0;
             for lanes in block.masks {
                 ctx.mask_pending.push_back(lanes);
+                mask_records += 1;
             }
             self.fast_stats.blocks_seen += 1;
             self.model_block_cache(&block, &ctx)?;
-            let has_masks = ctx.mask_pending.len() > mask_before;
-            mask_before = ctx.mask_pending.len();
-            self.commit_block(&mut ctx, block.id, block.pcs, has_masks)?;
+            self.commit_block(&mut ctx, block.id, block.pcs, mask_records)?;
         }
         self.end_batch(ctx)
     }
@@ -653,10 +652,13 @@ impl Enricher {
     /// Commit one BBT block: every memoized segment applied wholesale, everything
     /// else through the per-instruction path.
     ///
-    /// `has_masks` says the trace carried at least one lane count for this
-    /// block, i.e. it was recorded with the tracer's `mask_capture` on. That
-    /// decides what a memoized segment may contain (see the
-    /// `mask_capture=off` rule below) and is passed in rather than derived here
+    /// `mask_records` is how many lane counts the trace carried for this
+    /// execution of the block. A block always retires whole, so with lane
+    /// capture on that is exactly the number of gated ops it contains; zero
+    /// with gated ops present means the trace was recorded with
+    /// `mask_capture=off` (see the rule below), and anything else is a
+    /// producer/consumer desync, refused here rather than left to shift every
+    /// later count onto the wrong op. It is passed in rather than derived here
     /// because the lane counts are queued by the caller alongside the block's
     /// trailing `vl`.
     fn commit_block(
@@ -664,7 +666,7 @@ impl Enricher {
         ctx: &mut LoopCtx,
         id: u32,
         pcs: &[u64],
-        has_masks: bool,
+        mask_records: u64,
     ) -> Result<()> {
         // A block whose memo could not be built (undecodable PC, straddled
         // function, ...) routes to the per-instruction path, which is always
@@ -687,12 +689,21 @@ impl Enricher {
         // a pop would misattribute every later count). The counter is the
         // consumer's half of the mask-accounting loss report, alongside
         // `MASK_BYTES_LOST`.
-        if !has_masks {
-            let masked_ops = self.block_cache.block_masked_ops(id);
-            if masked_ops > 0 {
-                self.fast_stats.mask_lanes_lost += masked_ops;
-                return self.commit_window(ctx, pcs);
-            }
+        let masked_ops = self.block_cache.block_masked_ops(id);
+        if mask_records == 0 && masked_ops > 0 {
+            self.fast_stats.mask_lanes_lost += masked_ops;
+            return self.commit_window(ctx, pcs);
+        }
+        if mask_records != masked_ops {
+            anyhow::bail!(
+                "BBT block {id} at PC {:#x}: the trace carries {mask_records} MASK \
+                 record(s) for it, but it contains {masked_ops} masked vector op(s). \
+                 Each execution of a masked op must carry exactly one record (or, \
+                 with the tracer's mask_capture=off, none at all); a mismatch means \
+                 the tracer and the decoder disagree on which ops are masked, and \
+                 every inactive-lane count after it would land on the wrong op.",
+                pcs.first().copied().unwrap_or(0),
+            );
         }
 
         for si in 0..self.block_cache.segment_count(id) {
