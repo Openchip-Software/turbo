@@ -266,10 +266,11 @@ pub fn word_is_vm0(word: u32) -> bool {
     let opcode = word & 0x7f;
     let vm = (word >> 25) & 1 == 0;
     if opcode == 0x57 {
-        // OP-V: funct3 == 0b111 is the `vsetvl*` group, whose "vm" position
-        // holds an immediate bit -- excluded, and excluded by the producer too,
-        // which never emits a `MASK` for it (its callback emits `VL`).
-        vm && (word >> 12) & 0x7 != 0x7
+        // OP-V: exactly the producer's compute predicate. It excludes the
+        // `vsetvl*` group (funct3 == 0b111, whose "vm" position holds an
+        // immediate bit) and the carry/merge ops whose `vm = 0` makes `v0` a
+        // data operand -- all of their lanes execute.
+        turbo_tracer_shared::vmem::is_masked_compute_vec(word)
     } else if opcode == 0b000_0111 || opcode == 0b010_0111 {
         // The vector load/store family, whose `mew` bit this rejects for the
         // same reason `VecMemOp::decode` asserts on it.
@@ -592,6 +593,10 @@ mod tests {
     /// neither predicate may call a mask load/store gated even when the raw
     /// vm bit says so.
     const VLM_V_VMSET: u32 = 0x02b5_0007;
+    /// `vmerge.vvm v3, v1, v2, v0` (funct6 010111, OPIVV, vm = 0).
+    const VMERGE_VVM: u32 = (0b010111 << 26) | (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
+    /// `vadc.vvm v3, v1, v2, v0` (funct6 010000, OPIVV, vm = 0).
+    const VADC_VVM: u32 = (0b010000 << 26) | (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
     /// `addi x1, x1, 1` -- not a vector op at all.
     const ADDI: u32 = 0x0010_8093;
 
@@ -616,6 +621,10 @@ mod tests {
         assert!(!word_is_vm0(VLM_V & !(1 << 25)));
         // Not vector at all.
         assert!(!word_is_vm0(ADDI));
+        // `vmerge.vvm v3, v1, v2, v0` and `vadc.vvm v3, v1, v2, v0`: vm = 0,
+        // but v0 is the select/carry input and every lane executes.
+        assert!(!word_is_vm0(VMERGE_VVM));
+        assert!(!word_is_vm0(VADC_VVM));
     }
 
     #[test]
@@ -689,6 +698,8 @@ mod tests {
             VLE64_MASKED,
             VSE64_UNMASKED,
             VSE64_MASKED,
+            VMERGE_VVM,
+            VADC_VVM,
             ADDI,
         ] {
             for w in [word, word | (1 << 25), word & !(1 << 25)] {

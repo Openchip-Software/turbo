@@ -133,8 +133,37 @@ pub struct VecMemOp {
 /// handled by the caller's `vl` and the popcount itself. A `mew`-set word
 /// cannot be a compute op this predicate misjudges: the count only ever
 /// reports lanes, never widths.
+///
+/// Excludes the ops whose `vm = 0` form reads `v0` as a *data* operand rather
+/// than a lane gate (see [`is_v0_operand_compute`]): every one of their `vl`
+/// lanes executes, so they turn nothing off.
 pub fn is_masked_compute_vec(insn: u32) -> bool {
-    insn & 0x7f == 0x57 && (insn >> 12) & 0x7 != 0x7 && (insn >> 25) & 1 == 0
+    insn & 0x7f == 0x57
+        && (insn >> 12) & 0x7 != 0x7
+        && (insn >> 25) & 1 == 0
+        && !is_v0_operand_compute(insn)
+}
+
+/// Whether an `OP-V` word is one of the ops whose `vm = 0` encoding makes `v0`
+/// a carry/borrow or select *input* instead of a mask: `vadc`, `vmadc`, `vsbc`,
+/// `vmsbc`, `vmerge` and `vfmerge` (RVV 1.0 sections 11.4, 11.15 and 13.15).
+/// All `vl` body lanes of these execute whatever `v0` holds, so counting the
+/// clear bits of `v0` as lanes turned off would invent inactive elements.
+///
+/// Matched by `funct6` *and* operand category, because the same `funct6`
+/// values mean unrelated, genuinely maskable ops under `OPMVV`/`OPMVX`/`OPFVV`
+/// (`vcpop.m`, `vzext.vf2`, `vfsqrt.v`, ...): the carry/merge group lives
+/// under the integer categories `OPIVV`/`OPIVX`/`OPIVI`, plus `vfmerge.vfm`
+/// at `funct6 = 010111` under `OPFVF`.
+pub fn is_v0_operand_compute(insn: u32) -> bool {
+    if insn & 0x7f != 0x57 {
+        return false;
+    }
+    let funct3 = (insn >> 12) & 0x7;
+    let funct6 = insn >> 26;
+    let opi = matches!(funct3, 0b000 | 0b011 | 0b100); // OPIVV, OPIVI, OPIVX
+    (opi && matches!(funct6, 0b010000..=0b010011 | 0b010111))
+        || (funct3 == 0b101 && funct6 == 0b010111) // OPFVF: vfmerge.vfm
 }
 
 impl VecMemOp {
@@ -495,8 +524,8 @@ mod tests {
 
     #[test]
     fn masked_compute_ops_are_recognised_by_the_weak_predicate() {
-        // vadd.vv vm=0: funct6=0, vs2=1, vs1=2, vd=3, vm=0, funct3=7, op=0x57.
-        let vadd_masked = (0b000000u32 << 26) | (1 << 20) | (2 << 15) | (0 << 12) | (3 << 7) | 0x57;
+        // vadd.vv vm=0: funct6=0, vs2=1, vs1=2, vd=3, vm=0, funct3=0 (OPIVV), op=0x57.
+        let vadd_masked: u32 = (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
         assert!(is_masked_compute_vec(vadd_masked));
         // Same op unmasked (bit 25 set): never gated by v0.
         assert!(!is_masked_compute_vec(vadd_masked | (1 << 25)));
@@ -507,10 +536,54 @@ mod tests {
         // A masked unit-stride *load* is not a compute op: the memory path
         // emits from its own capture callback, and double-counting there would
         // shift every later record.
-        let vle_masked = (0b00000 << 26) | (0 << 20) | (5 << 15) | (0b111 << 12) | 0x57;
+        // `vle64.v v0.t`: LOAD-FP opcode, width 0b111 (e64), vm = 0.
+        let vle_masked = (5 << 15) | (0b111 << 12) | LOAD_FP;
+        assert!(VecMemOp::decode(vle_masked).is_some_and(|op| op.masked));
         assert!(!is_masked_compute_vec(vle_masked));
         // Neither does any non-OP-V word, nor a masked scalar add (`addi`).
         assert!(!is_masked_compute_vec(0x0000_0013));
+    }
+
+    /// `vm = 0` on a carry/merge op reads `v0` as data: every lane runs. The
+    /// same `funct6` under a non-integer category is an unrelated op that
+    /// really is masked, and must stay counted.
+    #[test]
+    fn carry_and_merge_ops_are_not_masked() {
+        // vd=3, vs1=2, vs2=1, vm=0.
+        let op_v = |funct6: u32, funct3: u32| {
+            (funct6 << 26) | (1 << 20) | (2 << 15) | (funct3 << 12) | (3 << 7) | 0x57
+        };
+        let (opivv, opfvv, opmvv, opivi, opivx, opfvf, opmvx) = (0, 1, 2, 3, 4, 5, 6);
+        for (name, word) in [
+            ("vadc.vvm", op_v(0b010000, opivv)),
+            ("vadc.vxm", op_v(0b010000, opivx)),
+            ("vadc.vim", op_v(0b010000, opivi)),
+            ("vmadc.vvm", op_v(0b010001, opivv)),
+            ("vsbc.vvm", op_v(0b010010, opivv)),
+            ("vmsbc.vxm", op_v(0b010011, opivx)),
+            ("vmerge.vvm", op_v(0b010111, opivv)),
+            ("vmerge.vxm", op_v(0b010111, opivx)),
+            ("vmerge.vim", op_v(0b010111, opivi)),
+            ("vfmerge.vfm", op_v(0b010111, opfvf)),
+        ] {
+            assert!(is_v0_operand_compute(word), "{name}");
+            assert!(
+                !is_masked_compute_vec(word),
+                "{name}: v0 is an operand, not a mask"
+            );
+        }
+        for (name, word) in [
+            ("vcpop.m v0.t", op_v(0b010000, opmvv)),
+            ("vmv.s.x-shaped OPMVX", op_v(0b010000, opmvx)),
+            ("vzext.vf2 v0.t", op_v(0b010010, opmvv)),
+            ("vfcvt v0.t (VFUNARY0)", op_v(0b010010, opfvv)),
+            ("vfsqrt.v v0.t (VFUNARY1)", op_v(0b010011, opfvv)),
+            ("vadd.vv v0.t", op_v(0b000000, opivv)),
+            ("vredsum.vs v0.t", op_v(0b000000, opmvv)),
+        ] {
+            assert!(!is_v0_operand_compute(word), "{name}");
+            assert!(is_masked_compute_vec(word), "{name}: a real v0.t mask");
+        }
     }
 
     #[test]

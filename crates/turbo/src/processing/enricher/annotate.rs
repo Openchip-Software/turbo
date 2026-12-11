@@ -763,15 +763,26 @@ fn vec_data_attrs(r: &PcRecord) -> String {
     let lmul_txt = r.lmul.map(|l| format!("{l:?}")).unwrap_or_default();
     format!(
         " data-vsew=\"{}\" data-vlmul=\"{}\" data-vlmin=\"{}\" \
-         data-vlmax=\"{}\" data-velems=\"{}\" data-vexec=\"{}\"{}",
+         data-vlmax=\"{}\" data-velems=\"{}\" data-vexec=\"{}\"{}{}",
         sew_label(r.sew),
         esc(&lmul_txt),
         r.vl_min,
         r.vl_max,
         r.vector_elems,
         r.exec_count,
+        inactive_data_attr(r),
         cache_data_attrs(r),
     )
+}
+
+/// The elements `v0.t` turned off at this PC (`PcRecord::vector_elems_inactive`),
+/// for the hover panel. Empty when none were, so an unmasked op -- or any op in
+/// a trace without lane capture -- renders exactly as before.
+fn inactive_data_attr(r: &PcRecord) -> String {
+    if r.vector_elems_inactive == 0 {
+        return String::new();
+    }
+    format!(" data-vinact=\"{}\"", r.vector_elems_inactive)
 }
 
 /// Per-instruction cache counts, for the hover panel.
