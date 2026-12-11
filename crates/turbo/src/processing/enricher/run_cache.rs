@@ -106,6 +106,11 @@ pub(crate) struct RunDelta {
     pub fmacc_instructions: u64,
     pub vector_load_instructions: u64,
     pub vector_elements: u64,
+    /// Always 0, and required to stay 0 by [`RoiInfo::add_run_delta`]'s debug
+    /// assert: the run caches refuse to memoize past a `InsnClass::mask_pops`
+    /// instruction, so a memoized run contains no execution a `MASK` record
+    /// could pair with, and a batched delta can never carry lanes.
+    pub vector_elements_inactive: u64,
     pub float_elements: u64,
     pub fmacc_elements: u64,
     pub vector_load_elements: u64,
@@ -465,6 +470,15 @@ fn build_run(decoder: &InstructionDecoder, start_pc: u64) -> Option<Run> {
             break;
         };
         if marker.is_some() || writes_vl(&ins) {
+            break;
+        }
+        // A masked vector op that pops a `MASK` record cannot be part of a
+        // memoized run: the run's batched `RunDelta` carries no lanes (see
+        // `RunDelta::vector_elements_inactive`), and on the BBT path the pop
+        // must pair the record with exactly this execution. Same rule, same
+        // reason, as `BlockCache::intern`'s segment split. Cost: a masked op
+        // leaves the memoized stretches and commits per-instruction.
+        if class.mask_pops() {
             break;
         }
 

@@ -46,6 +46,12 @@
 //!   capture the runtime addresses of
 //!   vector loads and stores, so a consumer can replay the workload's cache
 //!   footprint.
+//! - `mask_capture=on|off` (default `on`, env fallback `TURBO_MASK_CAPTURE`):
+//!   count the lanes `v0.t` turns off on each masked vector instruction, as a
+//!   `MASK` record per execution. Off leaves every trace's masked ops counted at
+//!   their full `vl` (the pre-existing behaviour) and removes an `R_REGS`
+//!   callback per masked *compute* instruction; a masked *memory* instruction
+//!   already pays the `v0` read for the footprint when `mem_capture` is on.
 //! - `vl_verify=abort|warn|off` (default `abort`): what to do when the
 //!   computed-vs-read `vl` oracle disagrees with QEMU. See [`check_vl_oracle`].
 //! - `compress=0..9` (default 1): deflate level for record-log payloads.
@@ -102,7 +108,9 @@ use std::sync::Mutex;
 use turbo_tracer_shared::bbt::{
     bbt_block, encode_block_desc, MemGroupKind, BBT_ADDR_BITS, BBT_MAX_BLOCK_ID,
 };
-use turbo_tracer_shared::vmem::{indexed_lines, sew_bits_from_vtype, VecMemOp};
+use turbo_tracer_shared::vmem::{
+    inactive_lanes, indexed_lines, is_masked_compute_vec, sew_bits_from_vtype, VecMemOp,
+};
 
 // ---------------------------------------------------------------------------
 // `vsetvl*` / computed-`vl` counters
@@ -142,6 +150,15 @@ static VLEFF_TRIMS: AtomicU64 = AtomicU64::new(0);
 /// next one is about to overwrite the pending mark. Non-zero means a `vl` record
 /// was owed and never emitted -- see [`TurboTracePlugin::note_ff_successor`].
 static VLEFF_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// `v0` reads actually taken for the inactive-lane count of masked compute ops,
+/// i.e. `R_REGS` callbacks beyond the memory capture's own. Non-zero means the
+/// workload has masked compute ops; see the perf note on their registration in
+/// [`TurboTracePlugin::on_translation_block_translate`].
+static MASK_COMPUTE_EXECS: AtomicU64 = AtomicU64::new(0);
+/// Masked-vector-op executions whose *memory* path counted lanes off (the
+/// capture callbacks' v0 read, shared with the footprint rather than repeated).
+static MASK_MEM_EXECS: AtomicU64 = AtomicU64::new(0);
 
 /// Computed-vs-read `vl` comparisons actually taken (see [`check_vl_oracle`]).
 static VL_ORACLE_SAMPLES: AtomicU64 = AtomicU64::new(0);
@@ -293,33 +310,82 @@ fn read_mask_into(data: &mut PerVCPUData, pc: u64, out: &mut Vec<u8>) {
     );
 }
 
-/// Whether this execution of the non-indexed `op` accessed no element: `vl = 0`,
-/// or masked with no active element among the first `vl`. Reads `v0` only for a
-/// masked op with `vl > 0`, so the unmasked hot path stays GP-reads only.
+/// Lanes `v0.t` turns off in the masked compute op at `pc`, reading `v0` and
+/// the shadow `vl`. The consumer scales the lanes to elements by the same
+/// `elem_mult` it applies to `vl`, so what leaves here is always lanes.
+///
+/// A masked compute op is never a block terminator: only a `vsetvl*` and a
+/// `vl*ff` end a TB dynamically, and neither is a compute op (the ff is a load,
+/// and the producer never sends a `MASK` for it). So the record this feeds can
+/// only land inside its own block, in instruction order.
+fn emit_mask_off(
+    encoders: &VCPUArray<TraceEncoder>,
+    per_vcpu_data: &VCPUArray<PerVCPUData>,
+    shadow: VtypeShadow,
+    vcpu_idx: VCPUIndex,
+    pc: u64,
+) {
+    let vl = TurboTracePlugin::sb_get(shadow.vl, vcpu_idx);
+    if vl == 0 {
+        // No lane to turn off, and nothing to read.
+        return;
+    }
+    // SAFETY: QEMU guarantees vcpu_idx callbacks run only on that vCPU's thread.
+    let Some(data) = (unsafe { per_vcpu_data.get_mut(vcpu_idx) }) else {
+        return;
+    };
+    MASK_COMPUTE_EXECS.fetch_add(1, Ordering::Relaxed);
+    let mut mask = std::mem::take(&mut data.mask_buf);
+    mask.clear();
+    assert!(
+        data.read_vreg_into(0, &mut mask),
+        "masked vector op at PC {pc:#x}: could not read v0, so how many of its \
+         {vl} lanes it executed is unknown. Does this QEMU expose v0..v31 through \
+         the plugin API?"
+    );
+    let inactive = inactive_lanes(&mask, vl);
+    data.mask_buf = mask;
+    // SAFETY: as above.
+    if let Some(encoder) = unsafe { encoders.get_mut(vcpu_idx) } {
+        encoder.record_mask(inactive);
+    }
+}
+
+/// Whether this execution of the non-indexed `op` accessed nothing (see
+/// [`VecMemOp::accesses_nothing`]), **and** -- when it was masked -- how many
+/// of its `vl` lanes `v0.t` turned off.
+///
+/// The two share one `v0` read: an op that accessed nothing is exactly the case
+/// of zero active lanes, so the footprint path never reads `v0` twice for one
+/// instruction. Returns `(nothing, inactive_lanes)`; the lanes are 0 for an
+/// unmasked op and for `vl = 0`, and are *lanes*, not elements -- the consumer
+/// scales them by the op's `elem_mult` offline.
 fn accesses_nothing(
     per_vcpu_data: &VCPUArray<PerVCPUData>,
     shadow: VtypeShadow,
     vcpu_idx: VCPUIndex,
     op: &VecMemOp,
     pc: u64,
-) -> bool {
+) -> (bool, u64) {
     if !op.uses_vl() {
-        return false;
+        return (false, 0);
     }
     let vl = TurboTracePlugin::sb_get(shadow.vl, vcpu_idx);
     if vl == 0 || !op.masked {
-        return vl == 0;
+        return (vl == 0, 0);
     }
     // SAFETY: QEMU guarantees vcpu_idx callbacks run only on that vCPU's thread.
     let Some(data) = (unsafe { per_vcpu_data.get_mut(vcpu_idx) }) else {
-        return false;
+        return (false, 0);
     };
+    MASK_MEM_EXECS.fetch_add(1, Ordering::Relaxed);
     let mut mask = std::mem::take(&mut data.mask_buf);
     mask.clear();
     read_mask_into(data, pc, &mut mask);
     let nothing = op.accesses_nothing(vl, &mask);
+    let inactive = inactive_lanes(&mask, vl);
     data.mask_buf = mask;
-    nothing
+    (nothing, inactive)
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,6 +1379,13 @@ struct TurboTracePlugin {
     /// input to the cache-footprint replay. Plugin arg `mem_capture` (default
     /// on); off removes an `R_REGS` callback per vector memory instruction.
     mem_capture: bool,
+    /// Whether to record how many lanes `v0.t` turns off on each masked vector
+    /// instruction (the `MASK` record). Plugin arg `mask_capture` (default on);
+    /// off makes every masked op count at its full `vl`, as it did before the
+    /// record existed. Orthogonal to [`Self::mem_capture`]: lanes turned off is
+    /// a counting fact, not a footprint one, so a masked compute op registers
+    /// its own callback for this alone.
+    mask_capture: bool,
     /// Main-binary memory-map info (see [`write_meminfo`]), cached once written
     /// so later [`write_metadata`] calls (as libraries load) can include it
     /// without re-querying the QEMU plugin API. `None` until the first vCPU
@@ -1423,6 +1496,7 @@ impl Default for TurboTracePlugin {
             bbt_hash_buf: Vec::new(),
             vl_verify: VlVerify::Abort,
             mem_capture: true,
+            mask_capture: true,
             meminfo: None,
         }
     }
@@ -1571,6 +1645,25 @@ impl Register for TurboTracePlugin {
         }
         println!("  mem_capture: {}", mem_capture);
 
+        // Inactive-lane accounting. On by default: it is what makes
+        // `vector_elements` mean elements that really executed, and it costs an
+        // `R_REGS` callback only on masked *compute* sites (a masked memory op's
+        // lanes ride on the footprint capture, and an unmasked op pays nothing).
+        let mask_capture = match args.parsed.get("mask_capture") {
+            None => !matches!(
+                std::env::var("TURBO_MASK_CAPTURE")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("off" | "false" | "no" | "0")
+            ),
+            Some(qemu_plugin::install::Value::Bool(b)) => *b,
+            Some(qemu_plugin::install::Value::String(s)) => {
+                !matches!(s.as_str(), "off" | "false" | "no")
+            }
+            Some(_) => true,
+        };
+        println!("  mask_capture: {mask_capture}");
+
         std::fs::create_dir_all(&workdir).map_err(qemu_plugin::error::Error::IoError)?;
 
         // Before anything else: refuse to run under a -cpu configuration whose
@@ -1603,6 +1696,7 @@ impl Register for TurboTracePlugin {
         self.debug_enabled = debug_enabled;
         self.vl_verify = vl_verify;
         self.mem_capture = mem_capture;
+        self.mask_capture = mask_capture;
         SyscallWatch::install(id, self.per_vcpu_data.clone());
 
         Ok(())
@@ -2501,6 +2595,60 @@ impl HasCallbacks for TurboTracePlugin {
                 .map(u32::from_le_bytes)
                 .and_then(VecMemOp::decode);
 
+            // -- Masked ops the memory capture will not carry: count the lanes
+            //    `v0.t` turns off --
+            // A masked *memory* op's lanes ride on the capture callback below
+            // (it reads `v0` for the footprint already) -- but only when that
+            // callback exists. Two kinds of masked op have no ride to take: a
+            // compute op (`vadd.vv v3, v2, v1, v0.t`), which has no callback at
+            // all, and any masked memory op in a run with `mem_capture=off`.
+            // Both get a callback of their own here, and the cost is one
+            // `R_REGS` callback plus one `v0` read per execution of *that
+            // instruction only* -- sites are picked from the encoding here,
+            // once, and an unmasked op pays nothing. `MASK_MEM`/`MASK_COMPUTE`
+            // report how much of a workload actually pays.
+            //
+            // The predicate must cover exactly the masked ops the capture
+            // callbacks *don't* emit a `MASK` for, or the record stream gains a
+            // count no instruction will claim: the consumer pairs one count
+            // with one masked execution, so an op covered twice would make it
+            // desync, and one covered nowhere would silently shift every later
+            // count onto an earlier op.
+            //
+            // Independent of `mem_capture`: lanes turned off are a counting
+            // fact, not a footprint one. A masked compute op is never a block
+            // terminator (only a `vsetvl*` and a `vl*ff` end a TB dynamically),
+            // and a masked memory op's callback is an instruction callback of
+            // its own block, so in both cases the record can only land inside
+            // its own block, in order.
+            if self.mask_capture
+                && vec_mem_op
+                    .as_ref()
+                    .is_none_or(|op| !(self.mem_capture && op.masked))
+                && insn
+                    .data()
+                    .get(..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes)
+                    .is_some_and(is_masked_compute_vec)
+            {
+                let encoders_mask = encoders_loop.clone();
+                let per_vcpu_data_mask = per_vcpu_data_loop.clone();
+                let mask_pc = ipc;
+                insn.register_execute_callback_flags(
+                    move |vcpu_idx| {
+                        emit_mask_off(
+                            &encoders_mask,
+                            &per_vcpu_data_mask,
+                            shadow,
+                            vcpu_idx,
+                            mask_pc,
+                        );
+                    },
+                    qemu_plugin::sys::qemu_plugin_cb_flags::QEMU_PLUGIN_CB_R_REGS,
+                );
+            }
+
             // -- Fault-only-first loads: mark that a `vl` read is owed --
             // Independent of `mem_capture`: this is `vl` fidelity, not the
             // footprint. All this site does is store the PC; the read itself
@@ -2549,17 +2697,22 @@ impl HasCallbacks for TurboTracePlugin {
                     // is in the encoding and the `vl` already in the stream.
                     MemGroupKind::Base => {
                         let rs1 = op.rs1;
+                        let mask_off = op.masked;
                         insn.register_execute_callback_flags(
                             move |vcpu_idx| {
                                 // An op that accesses nothing leaves `x[rs1]` free
                                 // to hold anything: send the empty group instead.
-                                let values: &[u64] = if accesses_nothing(
+                                // The same v0 read says how many lanes were off,
+                                // and that count is owed for *every* masked op,
+                                // not just the all-inactive one.
+                                let (nothing, inactive) = accesses_nothing(
                                     &per_vcpu_data_mem,
                                     shadow,
                                     vcpu_idx,
                                     &op,
                                     mem_pc,
-                                ) {
+                                );
+                                let values: &[u64] = if nothing {
                                     &[]
                                 } else {
                                     &[read_base(&per_vcpu_data_mem, vcpu_idx, rs1, mem_pc)]
@@ -2567,6 +2720,9 @@ impl HasCallbacks for TurboTracePlugin {
                                 // SAFETY: vcpu_idx callbacks run only on that vCPU's thread.
                                 if let Some(encoder) = unsafe { encoders_mem.get_mut(vcpu_idx) } {
                                     encoder.record_mem_group(MemGroupKind::Base, values);
+                                    if mask_off {
+                                        encoder.record_mask(inactive);
+                                    }
                                 }
                             },
                             qemu_plugin::sys::qemu_plugin_cb_flags::QEMU_PLUGIN_CB_R_REGS,
@@ -2577,15 +2733,17 @@ impl HasCallbacks for TurboTracePlugin {
                     // the consumer.
                     MemGroupKind::BaseStride => {
                         let (rs1, rs2) = (op.rs1, op.rs2);
+                        let mask_off = op.masked;
                         insn.register_execute_callback_flags(
                             move |vcpu_idx| {
-                                let values: &[u64] = if accesses_nothing(
+                                let (nothing, inactive) = accesses_nothing(
                                     &per_vcpu_data_mem,
                                     shadow,
                                     vcpu_idx,
                                     &op,
                                     mem_pc,
-                                ) {
+                                );
+                                let values: &[u64] = if nothing {
                                     &[]
                                 } else {
                                     let base = read_base(&per_vcpu_data_mem, vcpu_idx, rs1, mem_pc);
@@ -2597,6 +2755,9 @@ impl HasCallbacks for TurboTracePlugin {
                                 // SAFETY: as above.
                                 if let Some(encoder) = unsafe { encoders_mem.get_mut(vcpu_idx) } {
                                     encoder.record_mem_group(MemGroupKind::BaseStride, values);
+                                    if mask_off {
+                                        encoder.record_mask(inactive);
+                                    }
                                 }
                             },
                             qemu_plugin::sys::qemu_plugin_cb_flags::QEMU_PLUGIN_CB_R_REGS,
@@ -2663,18 +2824,36 @@ impl HasCallbacks for TurboTracePlugin {
                                     op.masked.then_some(&mask[..]),
                                     &mut lines,
                                 );
-                                data.mask_buf = mask;
+                                let index_len = buf.len();
+                                data.index_buf = buf;
+                                // Same v0 read as the expansion above: for a
+                                // masked op the lane count rides along, and
+                                // only the popcount is new work here. Put the
+                                // scratch buffer back before the assert can
+                                // unwind past it, exactly where the old code
+                                // returned it, and keep counting lanes off
+                                // through `data.mask_buf`.
+                                let masked = op.masked;
+                                let inactive = if masked {
+                                    let n = inactive_lanes(&mask, vl);
+                                    data.mask_buf = mask;
+                                    n
+                                } else {
+                                    data.mask_buf = mask;
+                                    0
+                                };
                                 assert!(
                                     ok,
-                                    "vector memory op at PC {mem_pc:#x}: read {} index byte(s) \
-                                     for vl={vl} indices of {} bits",
-                                    buf.len(),
+                                    "vector memory op at PC {mem_pc:#x}: read {index_len} index \
+                                     byte(s) for vl={vl} indices of {} bits",
                                     op.width_bits
                                 );
-                                data.index_buf = buf;
 
                                 if let Some(encoder) = unsafe { encoders_mem.get_mut(vcpu_idx) } {
                                     encoder.record_mem_group(MemGroupKind::Lines, &lines);
+                                    if masked {
+                                        encoder.record_mask(inactive);
+                                    }
                                 }
                                 // SAFETY: as above -- reborrowed to return the
                                 // scratch buffer after the encoder borrow ends.

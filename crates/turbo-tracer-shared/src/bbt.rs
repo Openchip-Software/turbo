@@ -26,7 +26,8 @@
 //! | `0xD` | [`BBT_TAG_MEM`] — header of one vector memory op's address group |
 //! | `0xE` | [`BBT_TAG_ADDR`] — 28 bits of an address value; see [`MemGroupKind`] |
 //! | `0xF` | [`BBT_TAG_VL`] — a `vsetvl*` or a `vl*ff` produced this `vl`; value is the `vl` |
-//! | `0x1`..=`0xC` | reserved; see the note on `PARTIAL`/`SYNC` below |
+//! | `0xB` | [`BBT_TAG_MASK`] — a masked (`vm = 0`) vector op turned off this many lanes |
+//! | `0x1`..=`0xC` | reserved (minus `MASK`); see the note on `PARTIAL`/`SYNC` below |
 //!
 //! A `MEM` group is one `MEM` header followed by `n` address *pairs* (`ADDR`
 //! low half, then `ADDR` high half). The groups of a block follow that block's
@@ -54,6 +55,26 @@
 //!
 //! `vl` fits in 28 bits comfortably: the architectural maximum is `VLEN` (65536
 //! elements at `e8,m8` with the widest `VLEN` QEMU supports).
+//!
+//! # `MASK` — the lanes `v0.t` turns off
+//!
+//! A `MASK` record carries the count of *inactive* lanes of the vector
+//! instruction it follows: `vl - popcount(v0[vl-1:0])`, in lanes. It follows
+//! that instruction's `BLOCK` record and is ordered among the block's `MEM`
+//! records exactly like an instruction callback is: it is emitted by a *second*
+//! callback on the instruction — after the one that sends the op's address
+//! group — so a masked memory op's stream order is its `MEM` group first, then
+//! its `MASK`. A masked block terminator (a masked load feeding a branch, say)
+//! is routed through the same deferred callback its predecessor was, which runs
+//! *before* the successor's `BLOCK` record and therefore lands in the right
+//! place. (A masked `vl*ff` would break this ordering; like the ffo-vl caveat,
+//! it survives as a known caveat rather than being chased.) The consumer pops a
+//! `MASK` at the next `vm = 0` vector op it walks — at the *commit* walk, which
+//! every trace has; the `MEM` side of the pairing is walked at the cache
+//! replay, and a trace without `--cache-sim` carries groups but models
+//! nothing. An unmasked op, a whole-register op, and a mask memory op
+//! (`vlm.v`/`vsm.v`, which *are* the `v0` writes) emit none.
+//! Like `vl`, 28 bits bound any lane count a configuration can produce.
 //!
 //! `PARTIAL(n)` (a block was entered but only `n` instructions retired, after a
 //! fault) and `SYNC(pc)` (discard position, restart at an absolute PC) are
@@ -93,6 +114,9 @@ pub const BBT_TAG_VL: u32 = 0xF;
 /// Tag: header of one vector memory op's address group. Value is
 /// `kind << 24 | n`, `n` being the number of 64-bit address values that follow.
 pub const BBT_TAG_MEM: u32 = 0xD;
+/// Tag: a masked (`vm = 0`) vector op turned this many lanes off. See the
+/// `MASK` section of the [module docs](self).
+pub const BBT_TAG_MASK: u32 = 0xB;
 /// Tag: one half of an address value. Values travel as a low-half word followed
 /// by a high-half word, 28 bits each.
 pub const BBT_TAG_ADDR: u32 = 0xE;
@@ -198,6 +222,17 @@ pub fn bbt_addr_join(lo: u32, hi: u32) -> u64 {
     u64::from(lo & BBT_VALUE_MASK) | (u64::from(hi & BBT_VALUE_MASK) << BBT_ADDR_HALF_BITS)
 }
 
+/// Whether a record word may sit inside a `MEM` group's run of values.
+///
+/// A `MASK` word is not a value, but it *is* a word of the block region between
+/// the `BLOCK` record and the trailing `VL`, so the group walker must step over
+/// it rather than treat it as an end-of-run (which would silently reattribute
+/// the groups after it) or as a corrupt body value.
+#[inline(always)]
+pub fn bbt_is_mask_word(word: u32) -> bool {
+    word >> BBT_TAG_SHIFT == BBT_TAG_MASK
+}
+
 /// Sign-extend a stride recovered by [`bbt_addr_join`] from its
 /// [`BBT_ADDR_BITS`]-wide wrapped form.
 #[inline(always)]
@@ -251,8 +286,17 @@ pub fn bbt_block(id: u32) -> u32 {
 /// `VLEN` QEMU supports, and are saturated rather than silently truncated.
 #[inline(always)]
 pub fn bbt_vl(vl: u64) -> u32 {
-    let v = (vl as u32).min(BBT_VALUE_MASK);
+    let v = vl.min(BBT_VALUE_MASK as u64) as u32;
     (BBT_TAG_VL << BBT_TAG_SHIFT) | v
+}
+
+/// Encode a `MASK` record: the inactive-lane count of the masked vector op it
+/// follows. Sized and saturated exactly like [`bbt_vl`] — the count never
+/// exceeds the op's `vl`.
+#[inline(always)]
+pub fn bbt_mask(inactive: u64) -> u32 {
+    let v = inactive.min(BBT_VALUE_MASK as u64) as u32;
+    (BBT_TAG_MASK << BBT_TAG_SHIFT) | v
 }
 
 /// One decoded record.
@@ -262,6 +306,8 @@ pub enum BbtRecord {
     Block(u32),
     /// A `vsetvl*` or a `vl*ff` produced this `vl`.
     Vl(u32),
+    /// A masked (`vm = 0`) vector op turned this many lanes off.
+    Mask(u32),
     /// Header of a vector memory op's address group: its kind, and how many
     /// 64-bit values (i.e. `2 * len` `Addr` records) follow.
     ///
@@ -281,6 +327,7 @@ pub fn bbt_decode(word: u32) -> BbtRecord {
     match word >> BBT_TAG_SHIFT {
         BBT_TAG_BLOCK => BbtRecord::Block(word & BBT_VALUE_MASK),
         BBT_TAG_VL => BbtRecord::Vl(word & BBT_VALUE_MASK),
+        BBT_TAG_MASK => BbtRecord::Mask(word & BBT_VALUE_MASK),
         BBT_TAG_MEM => BbtRecord::Mem {
             kind: (word & BBT_VALUE_MASK) >> BBT_MEM_KIND_SHIFT,
             len: word & BBT_MEM_MAX_LEN,
@@ -449,6 +496,21 @@ mod tests {
         assert_eq!(bbt_decode(bbt_vl(65536)), BbtRecord::Vl(65536));
         // A vl record is never confusable with a block record.
         assert_ne!(bbt_vl(0) >> BBT_TAG_SHIFT, BBT_TAG_BLOCK);
+    }
+
+    #[test]
+    fn mask_records_round_trip_and_never_collide() {
+        assert_eq!(bbt_decode(bbt_mask(0)), BbtRecord::Mask(0));
+        assert_eq!(bbt_decode(bbt_mask(5)), BbtRecord::Mask(5));
+        assert_eq!(bbt_decode(bbt_mask(65536)), BbtRecord::Mask(65536));
+        // The same lane count must never decode as the vl it equals.
+        assert_ne!(bbt_mask(8), bbt_vl(8));
+        assert_ne!(bbt_mask(0) >> BBT_TAG_SHIFT, BBT_TAG_BLOCK);
+        // Saturates like bbt_vl rather than wrapping.
+        assert_eq!(
+            bbt_decode(bbt_mask(1 << 40)),
+            BbtRecord::Mask(BBT_VALUE_MASK)
+        );
     }
 
     #[test]

@@ -121,6 +121,22 @@ pub struct VecMemOp {
     pub masked: bool,
 }
 
+/// Whether a 32-bit instruction word is a masked (`vm = 0`) **compute** vector
+/// op -- an `OP-V` (opcode `0b1010111`, `funct3 != 0b111` so not a `vsetvl*`)
+/// whose `vm` bit is `0`.
+///
+/// This is deliberately the weak predicate, not a decode: the element-wise and
+/// reduction compute forms all share the encoding, and none of them can be
+/// mistaken for the memory family (which lives under the load/store opcodes).
+/// The tail-agnostic policy writes inactive lanes but never *turns them off*
+/// execution-wise, and an op with `vl = 0` turns off nothing -- both are
+/// handled by the caller's `vl` and the popcount itself. A `mew`-set word
+/// cannot be a compute op this predicate misjudges: the count only ever
+/// reports lanes, never widths.
+pub fn is_masked_compute_vec(insn: u32) -> bool {
+    insn & 0x7f == 0x57 && (insn >> 12) & 0x7 != 0x7 && (insn >> 25) & 1 == 0
+}
+
 impl VecMemOp {
     /// Decode a 32-bit instruction word, or `None` if it is not a vector
     /// load/store.
@@ -425,6 +441,34 @@ pub fn any_active(mask: &[u8], vl: u64) -> bool {
     rem != 0 && mask.get(full).is_some_and(|&b| b & ((1u8 << rem) - 1) != 0)
 }
 
+/// Number of active lanes among the first `vl` mask bits (bit `i` of `v0`,
+/// LSB-first within each byte -- the architectural element order). Bits past
+/// `vl` -- the tail lanes a `ta`/`tu` policy leaves whatever it leaves -- are
+/// not counted. A bit past the bytes given reads inactive, which is
+/// [`lane_active`]'s degenerate reading.
+pub fn active_count(mask: &[u8], vl: u64) -> u64 {
+    let full = ((vl / 8) as usize).min(mask.len());
+    let mut n = mask[..full]
+        .iter()
+        .map(|&b| b.count_ones() as u64)
+        .sum::<u64>();
+    let rem = vl % 8;
+    if rem != 0 {
+        n += mask
+            .get(full)
+            .map_or(0, |&b| (b & ((1u8 << rem) - 1)).count_ones() as u64);
+    }
+    n
+}
+
+/// Lanes `v0.t` turns *off* among the first `vl` of a masked op -- the
+/// quantity that does not execute. Callers pass this only for a masked
+/// (`vm = 0`) op; an unmasked op has no `v0` gate and turns off nothing, and
+/// `vl = 0` turns off nothing (there is no lane to turn off).
+pub fn inactive_lanes(mask: &[u8], vl: u64) -> u64 {
+    vl - active_count(mask, vl)
+}
+
 /// The cache lines a `(address, length)` run covers.
 pub fn lines_of(addr: u64, len: u64) -> impl Iterator<Item = u64> {
     let first = line_of(addr);
@@ -448,6 +492,49 @@ mod tests {
     }
     const LOAD_FP: u32 = 0b000_0111;
     const STORE_FP: u32 = 0b010_0111;
+
+    #[test]
+    fn masked_compute_ops_are_recognised_by_the_weak_predicate() {
+        // vadd.vv vm=0: funct6=0, vs2=1, vs1=2, vd=3, vm=0, funct3=7, op=0x57.
+        let vadd_masked = (0b000000u32 << 26) | (1 << 20) | (2 << 15) | (0 << 12) | (3 << 7) | 0x57;
+        assert!(is_masked_compute_vec(vadd_masked));
+        // Same op unmasked (bit 25 set): never gated by v0.
+        assert!(!is_masked_compute_vec(vadd_masked | (1 << 25)));
+        // A vsetvli is OP-V with funct3 = 7 and must not match even though
+        // several of its immediate bits sit under the vm position.
+        let vsetvli = (0b011 << 3 << 20) | (5 << 15) | (0b111 << 12) | (6 << 7) | 0x57;
+        assert!(!is_masked_compute_vec(vsetvli));
+        // A masked unit-stride *load* is not a compute op: the memory path
+        // emits from its own capture callback, and double-counting there would
+        // shift every later record.
+        let vle_masked = (0b00000 << 26) | (0 << 20) | (5 << 15) | (0b111 << 12) | 0x57;
+        assert!(!is_masked_compute_vec(vle_masked));
+        // Neither does any non-OP-V word, nor a masked scalar add (`addi`).
+        assert!(!is_masked_compute_vec(0x0000_0013));
+    }
+
+    #[test]
+    fn active_count_pops_only_the_lane_bits() {
+        // 0b1011: lanes 0, 1 and 3 active. 3 execute, 1 is turned off.
+        let m = [0b1011];
+        assert_eq!(active_count(&m, 4), 3);
+        assert_eq!(inactive_lanes(&m, 4), 1);
+        // Bits past vl are tail lanes and are not counted either way.
+        assert_eq!(active_count(&m, 2), 2);
+        assert_eq!(inactive_lanes(&m, 2), 0);
+        assert_eq!(active_count(&m, 0), 0);
+        assert_eq!(inactive_lanes(&m, 0), 0);
+        // Multi-byte, with the partial last byte masked off.
+        let m = [0xFF, 0b0011];
+        assert_eq!(active_count(&m, 10), 10);
+        assert_eq!(active_count(&m, 12), 10);
+        assert_eq!(inactive_lanes(&m, 12), 2);
+        // A lane past the bytes reads inactive: a v0 shorter than ceil(vl/8)
+        // is a producer bug, and degrades to "nothing executed" rather than
+        // silently claiming lanes ran.
+        assert_eq!(active_count(&[], 8), 0);
+        assert_eq!(inactive_lanes(&[], 8), 8);
+    }
 
     #[test]
     fn vsetvl_immediate_forms_carry_their_sew() {

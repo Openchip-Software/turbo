@@ -118,6 +118,15 @@ pub struct PcRecord {
     pub class: u8,
     /// Sum of VL over executions (matches `RoiInfo::vector_elements` semantics).
     pub vector_elems: u64,
+    /// Lanes `v0.t` turned off over this PC's masked executions, in the same
+    /// element units as [`Self::vector_elems`] (a segment op scales each lane by
+    /// `nf`). `vector_elems - vector_elems_inactive` are the elements that
+    /// really executed. Always 0 for an unmasked PC, and 0 for a PC whose trace
+    /// predates the `MASK` record (or came from a producer with
+    /// `mask_capture=off`) -- it is indistinguishable from a genuinely unmasked
+    /// PC, which is the safe direction: nothing is subtracted that was not
+    /// measured. Matches `RoiInfo::vector_elements_inactive` semantics.
+    pub vector_elems_inactive: u64,
     /// Smallest VL seen (only meaningful for vector instructions).
     pub vl_min: u32,
     /// Largest VL seen (only meaningful for vector instructions).
@@ -384,6 +393,7 @@ impl PcProfile {
             // Aggregate element counts stay on the consuming vector op, so the
             // Σ vector_elems == RoiInfo.vector_elements invariant is preserved.
             rec.vector_elems += elems;
+            rec.vector_elems_inactive += delta.inactive;
             rec.vl_min = rec.vl_min.min(vl_used);
             rec.vl_max = rec.vl_max.max(vl_used);
             rec.sew = current_sew;
@@ -447,6 +457,7 @@ impl PcProfile {
             // Aggregate element counts stay on the consuming vector op, so the
             // Σ vector_elems == RoiInfo.vector_elements invariant is preserved.
             rec.vector_elems += elems * n;
+            rec.vector_elems_inactive += delta.inactive * n;
             rec.vl_min = rec.vl_min.min(vl_used);
             rec.vl_max = rec.vl_max.max(vl_used);
             rec.sew = current_sew;
@@ -462,6 +473,7 @@ impl PcProfile {
                 Some(e) => {
                     e.exec_count += o.exec_count;
                     e.vector_elems += o.vector_elems;
+                    e.vector_elems_inactive += o.vector_elems_inactive;
                     e.class |= o.class;
                     if o.vl_max > 0 {
                         e.vl_min = e.vl_min.min(o.vl_min);
