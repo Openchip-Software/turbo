@@ -159,3 +159,25 @@ fn mask_capture_off_reports_no_inactive_lanes() {
         assert!(inactive_by_pc(&run, func).is_empty(), "{func}");
     }
 }
+
+/// Masked ops at `vl = 0` turn nothing off but still carry their record. The
+/// block holding the `vl = 0` compute op and the `vl = 0` load must carry two
+/// records, or the decoder refuses the trace as desynchronised -- which is
+/// what the tracer's dropped compute-op record at `vl = 0` used to cause.
+#[test]
+fn masked_ops_at_vl_zero_still_carry_their_record() {
+    let run = run_kernel("vl0", "vmask_vl0", &[]);
+    assert_eq!(
+        elems(&run, "vl0_ops"),
+        (0, 0),
+        "vl = 0: no elements, none turned off"
+    );
+    assert!(inactive_by_pc(&run, "vl0_ops").is_empty());
+    assert_eq!(
+        elems(&run, "vl8_ops"),
+        (100 * 8, 100 * 4),
+        "the vl = 8 op keeps its own count"
+    );
+    let per_pc = inactive_by_pc(&run, "vl8_ops");
+    assert_eq!(per_pc.values().copied().collect::<Vec<_>>(), vec![400]);
+}

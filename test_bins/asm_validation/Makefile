@@ -23,7 +23,8 @@ VECTOR_ARITH_SRCS := \
 	vector_arithmetic/vfmul_simple \
 	vector_arithmetic/compute_intensive \
 	vector_arithmetic/vzvbb_ops \
-	vector_arithmetic/vmask_carry_merge
+	vector_arithmetic/vmask_carry_merge \
+	vector_arithmetic/vmask_vl0
 
 MEMORY_SRCS := \
 	memory/vload_store_simple \
@@ -70,6 +71,9 @@ $(OUTPUT_DIR)/vfmacc_simple.riscv: vector_arithmetic/vfmacc_simple.S | $(OUTPUT_
 	$(CC) $(ARCH) $(CFLAGS) $< -o $@
 
 $(OUTPUT_DIR)/vmask_carry_merge.riscv: vector_arithmetic/vmask_carry_merge.S | $(OUTPUT_DIR)
+	$(CC) $(ARCH) $(CFLAGS) $< -o $@
+
+$(OUTPUT_DIR)/vmask_vl0.riscv: vector_arithmetic/vmask_vl0.S | $(OUTPUT_DIR)
 	$(CC) $(ARCH) $(CFLAGS) $< -o $@
 
 $(OUTPUT_DIR)/vadd_simple.riscv: vector_arithmetic/vadd_simple.S | $(OUTPUT_DIR)

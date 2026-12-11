@@ -326,14 +326,32 @@ fn emit_mask_off(
     vcpu_idx: VCPUIndex,
     pc: u64,
 ) {
+    // Exactly one record per execution, whatever happens below: the consumer
+    // pops one at every execution of a gated op, so a skipped record hands the
+    // next op's count to this one.
+    let inactive = mask_off_lanes(per_vcpu_data, shadow, vcpu_idx, pc);
+    // SAFETY: QEMU guarantees vcpu_idx callbacks run only on that vCPU's thread.
+    if let Some(encoder) = unsafe { encoders.get_mut(vcpu_idx) } {
+        encoder.record_mask(inactive);
+    }
+}
+
+/// The lanes `v0.t` turns off at the masked op at `pc`, for [`emit_mask_off`].
+/// `vl = 0` turns nothing off and reads nothing -- the same 0 the memory
+/// capture path reports for a masked memory op at `vl = 0`.
+fn mask_off_lanes(
+    per_vcpu_data: &VCPUArray<PerVCPUData>,
+    shadow: VtypeShadow,
+    vcpu_idx: VCPUIndex,
+    pc: u64,
+) -> u64 {
     let vl = TurboTracePlugin::sb_get(shadow.vl, vcpu_idx);
     if vl == 0 {
-        // No lane to turn off, and nothing to read.
-        return;
+        return 0;
     }
     // SAFETY: QEMU guarantees vcpu_idx callbacks run only on that vCPU's thread.
     let Some(data) = (unsafe { per_vcpu_data.get_mut(vcpu_idx) }) else {
-        return;
+        return 0;
     };
     MASK_COMPUTE_EXECS.fetch_add(1, Ordering::Relaxed);
     let mut mask = std::mem::take(&mut data.mask_buf);
@@ -346,10 +364,7 @@ fn emit_mask_off(
     );
     let inactive = inactive_lanes(&mask, vl);
     data.mask_buf = mask;
-    // SAFETY: as above.
-    if let Some(encoder) = unsafe { encoders.get_mut(vcpu_idx) } {
-        encoder.record_mask(inactive);
-    }
+    inactive
 }
 
 /// Whether this execution of the non-indexed `op` accessed nothing (see
