@@ -913,4 +913,64 @@ mod instruction_mix_tests {
         let json = serde_json::to_string(&roi).expect("serialize");
         assert!(!json.contains("\"instruction_mix\""));
     }
+
+    /// The inactive-lane twin of the `vector_elements` accounting: the delta's
+    /// `inactive` (what the enricher resolved against the popped `MASK`
+    /// record) lands in `vector_elements_inactive`, capped at the elements
+    /// counted for the execution, and merges additively across scopes.
+    #[test]
+    fn inactive_lanes_are_counted_capped_and_merged() {
+        use crate::common::InsnDelta;
+
+        // A minimal vector-op delta: the flags carry IC_VECTOR, and elems/vl
+        // are what the enricher would have resolved for one execution.
+        let mut d = InsnDelta::default();
+        d.flags = crate::common::IC_VECTOR;
+        d.vl = 4;
+        d.elems = 4;
+        d.inactive = 2;
+
+        let mut roi = RoiInfo::new("t".to_string());
+        // count_instruction is the enricher's only path for a per-instruction
+        // delta, so it is what must carry the lanes.
+        let mut acc = crate::processing::enricher::StatsAccumulator::new();
+        acc.count_instruction(&d, None, None, &[]);
+        roi.instructions += 1;
+        roi.apply_delta(&d);
+
+        assert_eq!(roi.vector_elements_inactive, 2);
+        assert_eq!(
+            roi.vector_elements - roi.vector_elements_inactive,
+            2,
+            "elems - inactive is what really executed"
+        );
+        assert_eq!(
+            acc.global_roi().vector_elements_inactive,
+            roi.vector_elements_inactive,
+            "the accumulator's scopes must apply the same lanes"
+        );
+
+        // The cap: a masked fault-only-first load measured its lanes against
+        // the requested vl while elems stands at the trimmed one; the
+        // subtraction may never go negative.
+        let over = InsnDelta { inactive: 10, ..d };
+        roi.apply_delta(&over);
+        assert_eq!(
+            roi.vector_elements_inactive, 6,
+            "the cap is per execution: 2 + min(10, 4)"
+        );
+        assert_eq!(roi.vector_elements, 8);
+        assert!(roi.vector_elements >= roi.vector_elements_inactive);
+
+        // Merge (the per-hart fold before report generation) sums them.
+        let mut a = RoiInfo::new("a".to_string());
+        a.vector_elements = 8;
+        a.vector_elements_inactive = 3;
+        let mut b = RoiInfo::new("b".to_string());
+        b.vector_elements = 16;
+        b.vector_elements_inactive = 5;
+        a.merge_from(&b);
+        assert_eq!(a.vector_elements_inactive, 8);
+        assert_eq!(a.vector_elements, 24);
+    }
 }
