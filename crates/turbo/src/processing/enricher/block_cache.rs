@@ -68,11 +68,6 @@ struct BlockInfo {
     /// The block in commit order: memoizable stretches, and the individual
     /// instructions that must go through the per-instruction path.
     segments: Vec<Segment>,
-    /// How many of the block's instructions are masked vector ops that pop a
-    /// `MASK` record (see [`crate::common::InsnClass::mask_pops`]). Counted
-    /// once at intern so `commit_block` can route a `mask_capture=off` trace's
-    /// masked blocks per-PC without walking the instructions per execution.
-    masked_ops: u64,
 }
 
 /// A stretch of the block, in commit order.
@@ -147,6 +142,7 @@ impl BlockCache {
         &mut self,
         id: u32,
         pcs: &[u64],
+        mask_slots: &[bool],
         decoders: &MultiDecoder,
         resolver: &MultiResolver,
     ) -> Option<usize> {
@@ -156,7 +152,7 @@ impl BlockCache {
         }
         if self.blocks[idx].is_none() {
             self.blocks_interned += 1;
-            let info = self.intern(pcs, decoders, resolver);
+            let info = self.intern(pcs, mask_slots, decoders, resolver);
             if info.is_none() {
                 self.blocks_unusable += 1;
             }
@@ -188,17 +184,6 @@ impl BlockCache {
                 len: seg.len,
             },
             Segment::Single(off) => SegmentKind::Single(*off),
-        }
-    }
-
-    /// How many masked vector ops block `id` contains, i.e. how many `MASK`
-    /// records one execution of it would carry. `0` for the overwhelming
-    /// majority of blocks. Only meaningful for an interned block; `0` otherwise
-    /// (an uninterned block has no memo and routes per-PC anyway).
-    pub fn block_masked_ops(&self, id: u32) -> u64 {
-        match self.blocks.get(id as usize) {
-            Some(Some(Some(info))) => info.masked_ops,
-            _ => 0,
         }
     }
 
@@ -266,6 +251,7 @@ impl BlockCache {
     fn intern(
         &self,
         pcs: &[u64],
+        mask_slots: &[bool],
         decoders: &MultiDecoder,
         resolver: &MultiResolver,
     ) -> Option<BlockInfo> {
@@ -307,20 +293,16 @@ impl BlockCache {
         let mut segments: Vec<Segment> = Vec::new();
         let mut run_off: u16 = 0;
         let mut insns: Vec<RunInsn> = Vec::new();
-        let mut masked_ops: u64 = 0;
         for (i, &pc) in pcs.iter().enumerate() {
             let (ins, bytes, class, marker) =
                 decoder.get_instruction_class_and_marker_at(pc).ok()?;
-            if class.mask_pops() {
-                masked_ops += 1;
-            }
-            // A `MASK` record must pair with *its* execution, so a masked vector
-            // op is split out like a `vsetvl*`: its class pops at exactly the
-            // moment `commit_one` runs it, and a memoized segment applies no
-            // per-instruction deltas and pops nothing, so letting one inside a
-            // segment would strand its record and misattribute every later one.
-            // `RunCache::build_run` applies the same rule to the E-Trace path.
-            if marker.is_some() || writes_vl(&ins) || class.mask_pops() {
+            // A slot the producer flagged as carrying a `MASK` record is split
+            // out like a `vsetvl*`: its record pairs with exactly the moment
+            // `commit_one` runs it, and a memoized segment pops nothing. The
+            // flags are the producer's, from the block's dictionary entry, and
+            // fixed per block ID -- so they are safe to bake into the memo.
+            let mask_slot = mask_slots.get(i).copied().unwrap_or(false);
+            if marker.is_some() || writes_vl(&ins) || mask_slot {
                 if !insns.is_empty() {
                     segments.push(Segment::Run(RunSeg {
                         off: run_off,
@@ -353,7 +335,6 @@ impl BlockCache {
             func,
             pcs: pcs.to_vec().into_boxed_slice(),
             segments,
-            masked_ops,
         })
     }
 
@@ -493,7 +474,7 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        assert_eq!(c.module_index(0, &pcs(3), &d, &r), Some(0));
+        assert_eq!(c.module_index(0, &pcs(3), &[], &d, &r), Some(0));
         assert_eq!(segments(&c, 0), vec![(true, 0, 3)]);
         let (delta, len, _, _) = c.apply(0, 0, key()).expect("memo must build");
         assert_eq!(delta.instructions, 3);
@@ -512,7 +493,7 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        c.module_index(0, &pcs(2), &d, &r).unwrap();
+        c.module_index(0, &pcs(2), &[], &d, &r).unwrap();
         assert_eq!(segments(&c, 0), vec![(true, 0, 2)]);
         let (delta, len, _, _) = c.apply(0, 0, key()).unwrap();
         assert_eq!(delta.instructions, 2, "only what the block retired");
@@ -528,7 +509,27 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        c.module_index(0, &pcs(4), &d, &r).unwrap();
+        c.module_index(0, &pcs(4), &[], &d, &r).unwrap();
+        assert_eq!(
+            segments(&c, 0),
+            vec![(true, 0, 1), (false, 1, 1), (true, 2, 2)]
+        );
+    }
+
+    /// A slot the producer flagged as carrying a `MASK` record commits
+    /// individually so its record pairs with exactly that execution -- and the
+    /// split follows the producer's flag, not the cache's own decode: here the
+    /// flagged instruction is a scalar `addi` the decoder would never call
+    /// masked.
+    #[test]
+    fn a_producer_flagged_mask_slot_splits_the_block() {
+        let mut c = cache();
+        let d = decoders_for(&[ADDI_X1, ADDI_X1, ADDI_X1, ADDI_X1]);
+        let r = MultiResolver::new(vec![
+            crate::processing::function_lookup::ElfResolver::empty(),
+        ]);
+        c.module_index(0, &pcs(4), &[false, true, false, false], &d, &r)
+            .unwrap();
         assert_eq!(
             segments(&c, 0),
             vec![(true, 0, 1), (false, 1, 1), (true, 2, 2)]
@@ -543,7 +544,7 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        c.module_index(0, &pcs(4), &d, &r).unwrap();
+        c.module_index(0, &pcs(4), &[], &d, &r).unwrap();
         assert_eq!(
             segments(&c, 0),
             vec![(true, 0, 2), (false, 2, 1), (true, 3, 1)]
@@ -558,7 +559,7 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        c.module_index(0, &pcs(1), &d, &r).unwrap();
+        c.module_index(0, &pcs(1), &[], &d, &r).unwrap();
         assert_eq!(segments(&c, 0), vec![(false, 0, 1)]);
         assert!(c.apply(0, 0, key()).is_none(), "a Single has no aggregate");
     }
@@ -573,8 +574,14 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        assert_eq!(c.module_index(0, &[TEXT_ADDR + 0x10_000], &d, &r), None);
-        assert_eq!(c.module_index(0, &[TEXT_ADDR + 0x10_000], &d, &r), None);
+        assert_eq!(
+            c.module_index(0, &[TEXT_ADDR + 0x10_000], &[], &d, &r),
+            None
+        );
+        assert_eq!(
+            c.module_index(0, &[TEXT_ADDR + 0x10_000], &[], &d, &r),
+            None
+        );
         assert_eq!(c.blocks_interned(), 1, "a hopeless block is analysed once");
         assert_eq!(c.blocks_unusable(), 1);
     }
@@ -588,7 +595,7 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        c.module_index(0, &pcs(2), &d, &r).unwrap();
+        c.module_index(0, &pcs(2), &[], &d, &r).unwrap();
 
         let first = c.apply(0, 0, key()).unwrap().0.clone();
         assert_eq!(c.deltas_built(), 1);
@@ -617,7 +624,7 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        c.module_index(0, &pcs(2), &d, &r).unwrap();
+        c.module_index(0, &pcs(2), &[], &d, &r).unwrap();
         for i in 0..MAX_MEMO_ENTRIES {
             let k = VtypeKey {
                 vl: Some(i as u32 + 1),
@@ -657,7 +664,7 @@ mod tests {
         let r = MultiResolver::new(vec![
             crate::processing::function_lookup::ElfResolver::empty(),
         ]);
-        c.module_index(0, &pcs(3), &d, &r).unwrap();
+        c.module_index(0, &pcs(3), &[], &d, &r).unwrap();
         for _ in 0..N {
             c.apply(0, 0, k).unwrap();
         }

@@ -267,11 +267,7 @@ fn build_table(exec_bytes: &[u8], target: &Target, vlen_bytes: u16) -> Arc<[Deco
             // `riscv_isa` can return a length that disagrees with the
             // encoding (see above); the encoding wins.
             Some((instruction, len)) if len as u8 == encoded_len => DecodedInsn {
-                class: crate::common::InsnClass::from_instruction_at(
-                    &instruction,
-                    vlen_bytes,
-                    &exec_bytes[offset..offset + encoded_len as usize],
-                ),
+                class: crate::common::InsnClass::from_instruction(&instruction, vlen_bytes),
                 marker: detect_roi_marker_bytes(
                     &exec_bytes[offset..(offset + len).min(exec_bytes.len())],
                 ),

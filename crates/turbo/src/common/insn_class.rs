@@ -188,41 +188,14 @@ pub struct InsnClass {
     pub whole_reg_elems: u32,
     /// The `elem_mult` a traced mask count must be scaled by, i.e. whether
     /// this class runs `vl`-bounded steps at all (a whole-register or mask
-    /// memory op runs at its own `evl` and is never `vm0`, so its traced mask
-    /// lanes -- always 0 -- scale to 0 regardless; `vl = 0` is handled by
-    /// `inactive_elems`). `0` when `vl` does not drive the element count.
+    /// memory op runs at its own `evl`, so a count scales to 0 regardless;
+    /// `vl = 0` is handled by `inactive_elems`). `0` when `vl` does not drive
+    /// the element count. Which executions carry a count at all is declared
+    /// by the producer in the BBT dictionary, not derived here.
     pub mask_scale: u32,
     /// Mask load/store (`vlm.v`/`vsm.v`), which runs at `evl = ceil(vl/8)`
     /// rather than `vl`. See [`is_mask_mem`].
     pub mask_mem: bool,
-    /// `vm = 0` on a vector op whose lanes `v0` gates: never a whole-register
-    /// op (its `vm` must be 1) and never a mask load/store (which *are* the `v0`
-    /// accesses). The consumer's half of the BBT `MASK` protocol: only an op
-    /// this flags may pop a `MASK` record, and an op the trace sent one for but
-    /// that does not flag it is a hard desync error rather than a silent shift.
-    ///
-    /// Derived from the raw word's bit 25, which is only set when the caller
-    /// had the instruction's bytes: `riscv_isa` exposes no mask predicate, and
-    /// a byte-less classification (tests, `update_stats`) conservatively
-    /// answers `false` -- see [`MASK_BYTES_LOST`].
-    pub vm0: bool,
-}
-
-/// Count of classifications that had the instruction bytes *unavailable* and
-/// so could not read the `vm` bit: every one of those masked ops leaves its
-/// inactive lanes uncounted. Only the legacy byte-less constructors
-/// ([`InsnClass::from_instruction`]) ever bump it; the enricher's decode table
-/// always has the bytes. Monotonic for the process, so a caller reports the
-/// difference across its own work.
-pub static MASK_BYTES_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-impl InsnClass {
-    /// Whether a traced `MASK` record may pair with an execution of this
-    /// class: only a `vl`-bounded op whose lanes `v0` gates.
-    #[inline(always)]
-    pub fn mask_pops(self) -> bool {
-        self.vm0 && self.mask_scale != 0
-    }
 }
 
 // Classification flag bits for `InsnClass::flags`.
@@ -240,50 +213,14 @@ pub const IC_WHOLE_REG: u16 = 1 << 7;
 /// whose numeric suffix is the index width.
 pub const IC_INDEXED_MEM: u16 = 1 << 8;
 
-/// Whether a 32-bit instruction word is a vector op whose lanes `v0` gates --
-/// the `vm` bit clear on an op that really has one.
-///
-/// The consumer-side predicate of the BBT `MASK` protocol, and by construction
-/// the producer's: it is [`turbo_tracer_shared::vmem::mask_gates_lanes`], the
-/// set of instructions for which the tracer's `mask_site` registers a record
-/// in *either* `mem_capture` mode. It excludes the `vsetvl*` group, whole-
-/// register and mask loads/stores, and the carry/merge ops whose `vm = 0`
-/// makes `v0` a data operand.
-#[inline(always)]
-pub fn word_is_vm0(word: u32) -> bool {
-    turbo_tracer_shared::vmem::mask_gates_lanes(word)
-}
-
 impl InsnClass {
     /// Classify an instruction once, reusing the exact `riscv_isa` predicates
     /// that `update_stats` previously called per execution. `vlen_bytes` is the
     /// run-fixed `SYSTEM_VLEN` (folded into `bytes_const` for whole-register and
     /// scalar memory ops so the hot path never touches the atomic).
     pub fn from_instruction(ins: &riscv_isa::Instruction, vlen_bytes: u16) -> Self {
-        Self::from_instruction_at(ins, vlen_bytes, &[])
-    }
-
-    /// [`Self::from_instruction`] with the instruction's raw encoded bytes
-    /// available, which is the form the decode table uses. The bytes are what
-    /// set [`InsnClass::vm0`]: the `vm` bit is a position in the encoding, and
-    /// the decoded variant's `vm` field is not something this crate exposes a
-    /// predicate for. A caller without the bytes (tests, `update_stats`) gets
-    /// `vm0: false` -- an op that cannot pop a `MASK` record -- and bumps
-    /// [`InsnClass::MASK_BYTES_LOST`] so the caller can say how much of a
-    /// stream could not be mask-accounted for want of bytes.
-    pub fn from_instruction_at(
-        ins: &riscv_isa::Instruction,
-        vlen_bytes: u16,
-        ins_bytes: &[u8],
-    ) -> Self {
         let is_vector = ins.vector();
         let is_whole = ins.is_whole_register_instruction();
-        // Whether the caller had the encoding. A vector op classified without
-        // it cannot have its `vm` read, so count the lost mask information.
-        let have_bytes = !ins_bytes.is_empty();
-        if is_vector && !have_bytes {
-            MASK_BYTES_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         let is_load = ins.load();
         let is_store = ins.store();
         let is_mem = is_load || is_store;
@@ -354,18 +291,6 @@ impl InsnClass {
                 elem_mult
             },
             mask_mem: is_mask_mem(ins),
-            // The raw word, not the decoded variant: see `word_is_vm0`. A
-            // compressed instruction is never an OP-V word, so a 2-byte site
-            // can only ever produce this by its first half matching a vector
-            // encoding, which it cannot.
-            vm0: is_vector
-                && !is_whole
-                && !is_mask_mem(ins)
-                && have_bytes
-                && ins_bytes
-                    .get(..4)
-                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                    .is_some_and(|w| word_is_vm0(u32::from_le_bytes(w))),
         }
     }
 
@@ -520,242 +445,23 @@ mod tests {
             .0
     }
 
-    /// `vsetvli x0, x0, e32, m1` -- OP-V with `funct3 = 0b111`, whose `vm`
-    /// position holds an immediate bit rather than a mask gate.
-    const VSETVLI: u32 = 0x0100_7057;
-    /// `vl1r.v v4, (a0)` (`VL1RE8_V`) -- the whole-register load form. Its
-    /// encoding sets the `vm` position (bit 25), so a bit-only test would
-    /// already refuse it; the *form* exclusion is what handles the wider
-    /// whole-register family, which `whole_register_and_mask_mem_classes_
-    /// never_scale_a_mask_count` exercises.
+    /// `vl1r.v v4, (a0)` -- the whole-register load form, which runs at its
+    /// own `evl` rather than `vl`.
     const VL1R: u32 = 0x0285_0007;
-    /// `vlm.v v4, (a0)` -- the canonical mask load. `lumop = 01011` at bits
-    /// 24:20 leaves the `vm` position clear, so a bit-only test would wrongly
-    /// call it gated; the form exclusion is what keeps it from ever popping.
+    /// `vlm.v v4, (a0)` -- the mask load, which runs at `ceil(vl/8)`.
     const VLM_V: u32 = 0x00b5_0007;
-    /// The same compute op unmasked (`vm` set: no `v0` gate). Both spellings
-    /// of this word are the same value; the alias is here so a reader of the
-    /// vsetvl-toggle loop below cannot read the polarity wrong.
-    const VADD_VMSET: u32 = 0x0211_01d7;
-    /// `vadd.vv` masked (`vm` clear): the `v0.t` form that the trace pairs a
-    /// `MASK` record with.
+    /// `vadd.vv v3, v1, v2, v0.t`.
     const VADD_MASKED: u32 = 0x0011_01d7;
-    /// The same compute op unmasked (`vm` set: no `v0` gate).
-    const VADD_UNMASKED: u32 = VADD_MASKED | (1 << 25);
-    /// `vle64.v v4, (a0)` masked, and its unmasked form (`vm` set).
-    const VLE64_MASKED: u32 = 0x0005_7007;
-    const VLE64_UNMASKED: u32 = VLE64_MASKED | (1 << 25);
-    /// `vse64.v v4, (a0)` masked, and its unmasked form (`vm` set).
-    const VSE64_MASKED: u32 = 0x0005_7027;
-    const VSE64_UNMASKED: u32 = VSE64_MASKED | (1 << 25);
-    /// `VLM_V`'s bit pattern *with* the `vm` position set (`(1 << 25)` added
-    /// to `0x00b5_0007`). No mask load's canonical encoding sets it, so this
-    /// is the worst case that proves the mask-memory exclusion is by *form*:
-    /// neither predicate may call a mask load/store gated even when the raw
-    /// vm bit says so.
-    const VLM_V_VMSET: u32 = 0x02b5_0007;
-    /// `vmerge.vvm v3, v1, v2, v0` (funct6 010111, OPIVV, vm = 0).
-    const VMERGE_VVM: u32 = (0b010111 << 26) | (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
-    /// `vadc.vvm v3, v1, v2, v0` (funct6 010000, OPIVV, vm = 0).
-    const VADC_VVM: u32 = (0b010000 << 26) | (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
-    /// `addi x1, x1, 1` -- not a vector op at all.
-    const ADDI: u32 = 0x0010_8093;
 
-    #[test]
-    fn word_is_vm0_covers_exactly_the_maskable_vector_forms() {
-        // Compute forms gate on v0.
-        assert!(word_is_vm0(VADD_MASKED));
-        assert!(!word_is_vm0(VADD_UNMASKED));
-        // Memory forms, under both load and store opcodes.
-        assert!(word_is_vm0(VLE64_MASKED));
-        assert!(word_is_vm0(VSE64_MASKED));
-        assert!(!word_is_vm0(VLE64_UNMASKED));
-        // The exclusions: a vsetvl*'s "vm" is an immediate bit, a whole-register
-        // op has no vl to gate (and carries vm = 1 anyway), and vlm.v/vsm.v
-        // *are* the v0 access.
-        assert!(!word_is_vm0(VSETVLI));
-        assert!(!word_is_vm0(VSETVLI & !(1 << 25)));
-        assert!(!word_is_vm0(VSETVLI | (1 << 25)));
-        assert!(!word_is_vm0(VL1R));
-        assert!(!word_is_vm0(VL1R & !(1 << 25)));
-        assert!(!word_is_vm0(VLM_V));
-        assert!(!word_is_vm0(VLM_V & !(1 << 25)));
-        // Not vector at all.
-        assert!(!word_is_vm0(ADDI));
-        // `vmerge.vvm v3, v1, v2, v0` and `vadc.vvm v3, v1, v2, v0`: vm = 0,
-        // but v0 is the select/carry input and every lane executes.
-        assert!(!word_is_vm0(VMERGE_VVM));
-        assert!(!word_is_vm0(VADC_VVM));
-    }
-
-    #[test]
-    fn vm_polarity_matches_the_spec() {
-        // The whole protocol turns on which way the `vm` bit reads, so pin it
-        // down independent of every fixture derivation above:
-        //  * `vm = 0` (bit 25 clear) is the *masked* form, gated by `v0.t`
-        //    (riscv-v-spec: "The instructions with masked mapping have a
-        //    mask bit in the instruction encoding (vm field)... when vm=0 the
-        //    source and destination vector register lanes... are controlled by
-        //    the mask register"),
-        //  * so a *masked* fixture must have bit 25 clear, and the producer
-        //    (is_masked_compute_vec / VecMemOp::masked) fires on the same bit
-        //    being clear.
-        use turbo_tracer_shared::vmem::is_masked_compute_vec;
-
-        for w in [VADD_MASKED, VLE64_MASKED, VSE64_MASKED] {
-            assert_eq!(
-                (w >> 25) & 1,
-                0,
-                "{w:#010x}: a masked fixture must have vm clear"
-            );
-        }
-        for w in [VADD_UNMASKED, VLE64_UNMASKED, VSE64_UNMASKED] {
-            assert_eq!(
-                (w >> 25) & 1,
-                1,
-                "{w:#010x}: an unmasked fixture must have vm set"
-            );
-        }
-        // The producer agrees on the compute half (bit 25 clear == masked).
-        assert!(is_masked_compute_vec(VADD_MASKED));
-        assert!(!is_masked_compute_vec(VADD_UNMASKED));
-        // And the vm-set spelling of the same compute op is exactly the
-        // unmasked fixture, so the two derivations cannot drift.
-        assert_eq!(VADD_VMSET, VADD_UNMASKED);
-        // The canonical whole-register load sets the `vm` position exactly as
-        // its encoding requires, and its decode is never masked.
-        assert_eq!((VL1R >> 25) & 1, 1);
-        assert!(!turbo_tracer_shared::vmem::VecMemOp::decode(VL1R).is_some_and(|op| op.masked));
-    }
-
-    #[test]
-    fn word_is_vm0_agrees_with_the_producer_predicates() {
-        use turbo_tracer_shared::vmem::{mask_site, MaskSite};
-
-        // The consumer pops a MASK record exactly where the producer emits
-        // one, in *both* mem_capture modes: `mask_site` only moves the record
-        // between the capture callback and an own callback, and must never
-        // drop or add one. Disagreement in either direction desynchronises
-        // the pairing, so this runs over every word shape above plus each vm
-        // position toggled.
-        for word in [
-            VSETVLI,
-            VL1R,
-            VLM_V,
-            VLM_V_VMSET,
-            VADD_UNMASKED,
-            VADD_MASKED,
-            VLE64_UNMASKED,
-            VLE64_MASKED,
-            VSE64_UNMASKED,
-            VSE64_MASKED,
-            VMERGE_VVM,
-            VADC_VVM,
-            ADDI,
-        ] {
-            for w in [word, word | (1 << 25), word & !(1 << 25)] {
-                for mem_capture in [true, false] {
-                    assert_eq!(
-                        word_is_vm0(w),
-                        mask_site(w, mem_capture) != MaskSite::None,
-                        "{w:#010x} (mem_capture={mem_capture}): consumer and producer \
-                         disagree on the mask pairing"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn classification_reads_vm_only_from_the_bytes() {
-        SYSTEM_VLEN.set_bytes(16);
-        let vadd_masked = decode(VADD_MASKED);
-
-        // The fixtures that read a masked op's shape from the *encoding* must
-        // actually carry the masked bit value, or every assertion below that
-        // leans on them is vacuous.
-        assert_eq!(
-            VADD_MASKED >> 25 & 1,
-            0,
-            "a masked compute form has the vm bit clear"
-        );
-        assert_eq!(VLE64_MASKED >> 25 & 1, 0);
-        assert_eq!(VSE64_MASKED >> 25 & 1, 0);
-
-        // The byte-less constructor cannot read the vm bit, conservatively
-        // answers "cannot pop", and says so through the loss counter. The
-        // counter is process-wide and other tests bump it concurrently, so
-        // only the *delta* across a call is meaningful.
-        let lost = || MASK_BYTES_LOST.load(std::sync::atomic::Ordering::Relaxed);
-        let before = lost();
-        let blind = InsnClass::from_instruction(&vadd_masked, 16);
-        assert!(
-            !blind.vm0,
-            "a classification without bytes cannot claim vm = 0"
-        );
-        assert!(!blind.mask_pops());
-        assert!(
-            lost() >= before + 1,
-            "the lost mask information must be counted"
-        );
-
-        // A scalar op classified without bytes is not mask-relevant, so the
-        // counter stays put.
-        let addi = decode(ADDI);
-        let before = lost();
-        InsnClass::from_instruction(&addi, 16);
-        assert_eq!(
-            lost(),
-            before,
-            "a scalar classification must not count as lost lanes"
-        );
-
-        let bytes = VADD_MASKED.to_le_bytes();
-        let w = decode(VADD_MASKED);
-        let class = InsnClass::from_instruction_at(&w, 16, &bytes);
-        assert!(class.vm0 && class.mask_pops());
-        assert_eq!(class.mask_scale, class.elem_mult);
-        assert_eq!(class.vector_elements(4), 4);
-
-        // The masked memory form does pop, at one lane per element.
-        let vle_masked = decode(VLE64_MASKED);
-        let class = InsnClass::from_instruction_at(&vle_masked, 16, &VLE64_MASKED.to_le_bytes());
-        assert!(class.vm0 && class.mask_pops());
-        assert_eq!(inactive_elems(&class, 8, 5), 5);
-
-        // A mask-memory op never pops, and the exclusion is by form, not by
-        // the bit: even the vm-set spelling (which no canonical encoding
-        // produces, but which is what a bit-only test would wrongly accept)
-        // must not.
-        for w in [VLM_V, VLM_V_VMSET] {
-            let class = InsnClass::from_instruction_at(&decode(w), 16, &w.to_le_bytes());
-            assert!(!class.mask_pops(), "{w:#010x} is the v0 access itself");
-            assert_eq!(class.mask_scale, 0, "a mask op runs at evl, not vl");
-        }
-
-        // Same for an unmasked op: the bit says vm = 1, so nothing pops.
-        let vle_unmasked = decode(VLE64_UNMASKED);
-        let class =
-            InsnClass::from_instruction_at(&vle_unmasked, 16, &VLE64_UNMASKED.to_le_bytes());
-        assert!(!class.vm0 && !class.mask_pops());
-    }
-
+    /// Which ops carry a `MASK` record is the producer's call (the BBT
+    /// dictionary's slot flags); the class only says how a count scales. An op
+    /// that does not run `vl`-bounded steps scales any count to 0.
     #[test]
     fn whole_register_and_mask_mem_classes_never_scale_a_mask_count() {
         SYSTEM_VLEN.set_bytes(16);
-        for word in [VL1R, VLM_V, VLM_V_VMSET] {
-            let ins = decode(word);
-            // The exclusion must live in the class computed from the *real*
-            // encoding. The all-ones raw word cannot show that on its own:
-            // its bit 25 (the vm position) is *set*, and the predicate reads a
-            // set vm as "not gated", so vm0 is false for any class paired with
-            // these bytes. Force the gate on, and the *form* exclusion is what
-            // is tested: a class that cannot scale lanes must not pop under
-            // any gate value.
-            let mut class = InsnClass::from_instruction_at(&ins, 16, &u32::MAX.to_le_bytes());
-            class.vm0 = true;
+        for word in [VL1R, VLM_V] {
+            let class = InsnClass::from_instruction(&decode(word), 16);
             assert_eq!(class.mask_scale, 0, "{word:#010x} must not scale lanes");
-            assert!(!class.mask_pops(), "{word:#010x} must never pop a MASK");
             assert_eq!(inactive_elems(&class, 8, 8), 0);
         }
     }
@@ -763,8 +469,7 @@ mod tests {
     #[test]
     fn inactive_elems_scales_lanes_to_the_elems_units() {
         SYSTEM_VLEN.set_bytes(16);
-        let plain =
-            InsnClass::from_instruction_at(&decode(VADD_MASKED), 16, &VADD_MASKED.to_le_bytes());
+        let plain = InsnClass::from_instruction(&decode(VADD_MASKED), 16);
         assert_eq!(plain.vector_elements(8), 8);
         assert_eq!(inactive_elems(&plain, 8, 3), 3, "one lane per element");
         assert_eq!(inactive_elems(&plain, 8, 0), 0);
@@ -774,7 +479,7 @@ mod tests {
         // A segment op (vlseg2e64.v, elem_mult 2) leaves nf fields unexecuted
         // per lane turned off, in the same units elems reports.
         let seg_word = 0x2205_7207;
-        let seg = InsnClass::from_instruction_at(&decode(seg_word), 16, &seg_word.to_le_bytes());
+        let seg = InsnClass::from_instruction(&decode(seg_word), 16);
         assert_eq!(
             seg.elem_mult, 2,
             "the fixture must stay a 2-field segment op"

@@ -106,7 +106,8 @@ use vl_compute::{
 
 use std::sync::Mutex;
 use turbo_tracer_shared::bbt::{
-    bbt_block, encode_block_desc, MemGroupKind, BBT_ADDR_BITS, BBT_MAX_BLOCK_ID,
+    bbt_block, desc_size_byte, encode_block_desc, MemGroupKind, BBT_ADDR_BITS, BBT_DESC_MASK_SLOT,
+    BBT_MAX_BLOCK_ID,
 };
 use turbo_tracer_shared::vmem::{
     inactive_lanes, indexed_lines, mask_site, sew_bits_from_vtype, MaskSite, VecMemOp,
@@ -1964,6 +1965,22 @@ impl TurboTracePlugin {
         }
     }
 
+    /// Where this run emits the `MASK` record of `insn`, if anywhere: the one
+    /// decision both the callback registration and the block's dictionary
+    /// entry are made from, so the consumer -- which pairs records with the
+    /// slots the dictionary flags -- sees exactly the records that are sent.
+    /// `mask_capture=off` flags and emits nothing.
+    fn mask_site_of(&self, insn: &qemu_plugin::Instruction) -> MaskSite {
+        if !self.mask_capture {
+            return MaskSite::None;
+        }
+        insn.data()
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .map_or(MaskSite::None, |w| mask_site(w, self.mem_capture))
+    }
+
     /// Intern a translated block for BBT and return its dense dictionary ID.
     ///
     /// A newly-interned block's descriptor is appended to the shared dictionary
@@ -1993,11 +2010,20 @@ impl TurboTracePlugin {
             self.bbt_hash_buf.resize(base + size, 0);
             let got = insn.read_data(&mut self.bbt_hash_buf[base..]);
             debug_assert_eq!(got, size, "short instruction read at translate time");
-            insn_sizes.push(
-                u8::try_from(size).unwrap_or_else(|_| {
+            let size_byte = u8::try_from(size)
+                .ok()
+                .filter(|&b| b & BBT_DESC_MASK_SLOT == 0)
+                .unwrap_or_else(|| {
                     panic!("instruction at block {start_pc:#x} is {size} bytes, too wide for the BBT dictionary's per-instruction size byte")
-                }),
-            );
+                });
+            // Flag the slots that carry a `MASK` record. The flags are a pure
+            // function of the instruction bytes (hashed into the block's
+            // identity below) and of run-constant settings, so a re-used ID
+            // always describes the same slots.
+            insn_sizes.push(desc_size_byte(
+                size_byte,
+                self.mask_site_of(insn) != MaskSite::None,
+            ));
         }
         let hash = turbo_tracer_shared::fnv1a_hash_64(&self.bbt_hash_buf);
 
@@ -2627,18 +2653,9 @@ impl HasCallbacks for TurboTracePlugin {
             //
             // In both cases the callback is an instruction callback of the
             // op's own block, so the record lands inside that block, in order.
-            let mask_site = insn
-                .data()
-                .get(..4)
-                .and_then(|b| b.try_into().ok())
-                .map(u32::from_le_bytes)
-                .map_or(MaskSite::None, |w| mask_site(w, self.mem_capture));
-            // Lane capture off: no record from either site.
-            let mask_site = if self.mask_capture {
-                mask_site
-            } else {
-                MaskSite::None
-            };
+            // The block's dictionary entry flags exactly these slots (see
+            // `intern_block`), from this same function.
+            let mask_site = self.mask_site_of(insn);
             if mask_site == MaskSite::Own {
                 let encoders_mask = encoders_loop.clone();
                 let per_vcpu_data_mask = per_vcpu_data_loop.clone();

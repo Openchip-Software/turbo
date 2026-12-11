@@ -574,8 +574,8 @@ impl RoiInfo {
         self.branches += delta.branches;
         self.vector_instructions += delta.vector_instructions;
         self.vector_elements += delta.vector_elements;
-        // Always 0: a memoized run never contains a masked op (the run caches
-        // split at `mask_pops()` classes), so there are no lanes to add here.
+        // Always 0: a memoized run never pops a MASK count (block segments
+        // split at every producer-flagged slot), so there are no lanes here.
         // See `RoiInfo::vector_elements_inactive`.
         debug_assert_eq!(delta.vector_elements_inactive, 0);
         self.vector_elements_inactive += delta.vector_elements_inactive;
