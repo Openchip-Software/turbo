@@ -109,7 +109,7 @@ use turbo_tracer_shared::bbt::{
     bbt_block, encode_block_desc, MemGroupKind, BBT_ADDR_BITS, BBT_MAX_BLOCK_ID,
 };
 use turbo_tracer_shared::vmem::{
-    inactive_lanes, indexed_lines, is_masked_compute_vec, sew_bits_from_vtype, VecMemOp,
+    inactive_lanes, indexed_lines, mask_site, sew_bits_from_vtype, MaskSite, VecMemOp,
 };
 
 // ---------------------------------------------------------------------------
@@ -314,10 +314,11 @@ fn read_mask_into(data: &mut PerVCPUData, pc: u64, out: &mut Vec<u8>) {
 /// the shadow `vl`. The consumer scales the lanes to elements by the same
 /// `elem_mult` it applies to `vl`, so what leaves here is always lanes.
 ///
-/// A masked compute op is never a block terminator: only a `vsetvl*` and a
-/// `vl*ff` end a TB dynamically, and neither is a compute op (the ff is a load,
-/// and the producer never sends a `MASK` for it). So the record this feeds can
-/// only land inside its own block, in instruction order.
+/// Used for every [`MaskSite::Own`] op: masked compute ops, and masked memory
+/// ops in a run with `mem_capture` off. It is an instruction callback, which
+/// runs before its instruction and after its block's `BLOCK` record -- even
+/// for a masked `vl*ff`, the one such op that ends its TB -- so the record
+/// lands inside its own block, in instruction order.
 fn emit_mask_off(
     encoders: &VCPUArray<TraceEncoder>,
     per_vcpu_data: &VCPUArray<PerVCPUData>,
@@ -2597,41 +2598,33 @@ impl HasCallbacks for TurboTracePlugin {
 
             // -- Masked ops the memory capture will not carry: count the lanes
             //    `v0.t` turns off --
-            // A masked *memory* op's lanes ride on the capture callback below
-            // (it reads `v0` for the footprint already) -- but only when that
-            // callback exists. Two kinds of masked op have no ride to take: a
-            // compute op (`vadd.vv v3, v2, v1, v0.t`), which has no callback at
-            // all, and any masked memory op in a run with `mem_capture=off`.
-            // Both get a callback of their own here, and the cost is one
-            // `R_REGS` callback plus one `v0` read per execution of *that
-            // instruction only* -- sites are picked from the encoding here,
-            // once, and an unmasked op pays nothing. `MASK_MEM`/`MASK_COMPUTE`
-            // report how much of a workload actually pays.
+            // `mask_site` is the one statement of which instructions carry a
+            // `MASK` record and which callback emits it; the consumer pops at
+            // exactly the instructions it calls gated (`mask_gates_lanes`), so
+            // a record emitted twice or not at all would shift every later
+            // count onto the wrong op. A masked memory op with `mem_capture`
+            // on rides the capture callback below (it already reads `v0`);
+            // everything else masked -- a compute op, or a masked memory op
+            // with `mem_capture` off -- gets a callback of its own here, at the
+            // cost of one `R_REGS` callback plus one `v0` read per execution of
+            // *that instruction only*. `MASK_MEM`/`MASK_COMPUTE` report how
+            // much of a workload actually pays.
             //
-            // The predicate must cover exactly the masked ops the capture
-            // callbacks *don't* emit a `MASK` for, or the record stream gains a
-            // count no instruction will claim: the consumer pairs one count
-            // with one masked execution, so an op covered twice would make it
-            // desync, and one covered nowhere would silently shift every later
-            // count onto an earlier op.
-            //
-            // Independent of `mem_capture`: lanes turned off are a counting
-            // fact, not a footprint one. A masked compute op is never a block
-            // terminator (only a `vsetvl*` and a `vl*ff` end a TB dynamically),
-            // and a masked memory op's callback is an instruction callback of
-            // its own block, so in both cases the record can only land inside
-            // its own block, in order.
-            if self.mask_capture
-                && vec_mem_op
-                    .as_ref()
-                    .is_none_or(|op| !(self.mem_capture && op.masked))
-                && insn
-                    .data()
-                    .get(..4)
-                    .and_then(|b| b.try_into().ok())
-                    .map(u32::from_le_bytes)
-                    .is_some_and(is_masked_compute_vec)
-            {
+            // In both cases the callback is an instruction callback of the
+            // op's own block, so the record lands inside that block, in order.
+            let mask_site = insn
+                .data()
+                .get(..4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .map_or(MaskSite::None, |w| mask_site(w, self.mem_capture));
+            // Lane capture off: no record from either site.
+            let mask_site = if self.mask_capture {
+                mask_site
+            } else {
+                MaskSite::None
+            };
+            if mask_site == MaskSite::Own {
                 let encoders_mask = encoders_loop.clone();
                 let per_vcpu_data_mask = per_vcpu_data_loop.clone();
                 let mask_pc = ipc;
@@ -2697,7 +2690,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // is in the encoding and the `vl` already in the stream.
                     MemGroupKind::Base => {
                         let rs1 = op.rs1;
-                        let mask_off = op.masked;
+                        let mask_off = mask_site == MaskSite::MemCapture;
                         insn.register_execute_callback_flags(
                             move |vcpu_idx| {
                                 // An op that accesses nothing leaves `x[rs1]` free
@@ -2733,7 +2726,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // the consumer.
                     MemGroupKind::BaseStride => {
                         let (rs1, rs2) = (op.rs1, op.rs2);
-                        let mask_off = op.masked;
+                        let mask_off = mask_site == MaskSite::MemCapture;
                         insn.register_execute_callback_flags(
                             move |vcpu_idx| {
                                 let (nothing, inactive) = accesses_nothing(
@@ -2767,6 +2760,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // it is expanded here, at the only point it exists, and the
                     // resulting line set is emitted.
                     MemGroupKind::Lines => {
+                        let mask_off = mask_site == MaskSite::MemCapture;
                         insn.register_execute_callback_flags(
                             move |vcpu_idx| {
                                 // SAFETY: as above.
@@ -2833,7 +2827,7 @@ impl HasCallbacks for TurboTracePlugin {
                                 // unwind past it, exactly where the old code
                                 // returned it, and keep counting lanes off
                                 // through `data.mask_buf`.
-                                let masked = op.masked;
+                                let masked = mask_off;
                                 let inactive = if masked {
                                     let n = inactive_lanes(&mask, vl);
                                     data.mask_buf = mask;
