@@ -1246,6 +1246,9 @@ pub struct RunWithQemuOptions {
     /// Environment variables to set for the *guest* program (via QEMU's `-E`),
     /// e.g. `LD_LIBRARY_PATH` so a dynamically-linked guest finds its `.so`.
     pub guest_env: Vec<(String, String)>,
+    /// Extra `key=value` options appended to the tracer plugin's argument
+    /// string (`--tracer-arg`), e.g. `mem_capture=off`.
+    pub tracer_args: Vec<String>,
     /// `--strict-trace`: fail instead of reporting a trace that does not cover
     /// the whole run.
     pub strict_trace: bool,
@@ -1265,6 +1268,7 @@ fn build_qemu_runner(
     reference_traces: bool,
     vlen_bits: Option<u32>,
     guest_env: Vec<(String, String)>,
+    tracer_args: Vec<String>,
 ) -> QemuRunner {
     let mut qemu_runner = if let Some(config) = env_config {
         QemuRunner::from(config)
@@ -1282,6 +1286,9 @@ fn build_qemu_runner(
     }
     for (name, value) in guest_env {
         qemu_runner = qemu_runner.with_guest_env(name, value);
+    }
+    for arg in tracer_args {
+        qemu_runner = qemu_runner.with_tracer_arg(arg);
     }
     // Already resolved by the CLI layer as `--vlen` -> `cpu_config.json`'s
     // `vlen` -> `None`; `None` leaves the runner on `SYSTEM_VLEN`'s default.
@@ -1348,6 +1355,7 @@ pub fn run_with_live_qemu(
         reference_traces,
         vlen_bits,
         guest_env,
+        tracer_args,
         strict_trace,
     } = opts;
 
@@ -1371,6 +1379,7 @@ pub fn run_with_live_qemu(
         reference_traces,
         vlen_bits,
         guest_env,
+        tracer_args,
     );
 
     let binary_str = binary.to_string_lossy().into_owned();
@@ -1423,6 +1432,9 @@ pub struct RecordWithQemuOptions {
     /// Environment variables to set for the *guest* program (via QEMU's `-E`),
     /// e.g. `LD_LIBRARY_PATH` so a dynamically-linked guest finds its `.so`.
     pub guest_env: Vec<(String, String)>,
+    /// Extra `key=value` options appended to the tracer plugin's argument
+    /// string (`--tracer-arg`), e.g. `mem_capture=off`.
+    pub tracer_args: Vec<String>,
 }
 
 /// Run a binary under QEMU with the tracing plugin enabled and wait for it to
@@ -1442,6 +1454,7 @@ pub fn record_with_qemu(
         reference_traces,
         vlen_bits,
         guest_env,
+        tracer_args,
     } = opts;
 
     log::info!(
@@ -1457,6 +1470,7 @@ pub fn record_with_qemu(
         reference_traces,
         vlen_bits,
         guest_env,
+        tracer_args,
     );
     let binary_str = binary.to_string_lossy().into_owned();
     let bin_args_refs: Vec<&str> = bin_args.iter().map(|s| s.as_str()).collect();
