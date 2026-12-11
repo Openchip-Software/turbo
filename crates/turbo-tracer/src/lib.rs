@@ -1905,6 +1905,9 @@ impl TurboTracePlugin {
             meminfo: self.meminfo.clone(),
             libs,
             map_generation: generation,
+            bbt_format: turbo_tracer_shared::bbt::BBT_FORMAT_VERSION,
+            mask_capture: Some(self.mask_capture),
+            mem_capture: Some(self.mem_capture),
         };
         match metadata.write_to_workdir(&self.workdir) {
             Ok(()) => {

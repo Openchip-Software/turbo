@@ -351,6 +351,8 @@ impl StatsAccumulator {
             vlen_bits: SYSTEM_VLEN
                 .is_set()
                 .then(|| SYSTEM_VLEN.get_bytes() as u32 * 8),
+            // Known only from the recording's metadata; the workflow fills it.
+            mask_capture: None,
         }
     }
 

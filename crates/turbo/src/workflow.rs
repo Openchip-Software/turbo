@@ -254,6 +254,7 @@ pub(crate) fn merge_perf_data(parts: impl Iterator<Item = PerformanceData>) -> P
     let mut func_idx: std::collections::HashMap<Arc<str>, usize> = std::collections::HashMap::new();
     for pd in parts {
         merged.vlen_bits = merged.vlen_bits.or(pd.vlen_bits);
+        merged.mask_capture = merged.mask_capture.or(pd.mask_capture);
         // Merge ROIs (ROI regions)
         for roi in pd.rois {
             match roi_idx.get(&roi.name) {
@@ -1039,6 +1040,19 @@ pub fn run_perf_workflow_opt(
         instruction_count,
         trace_integrity,
     );
+    // Whether the inactive-lane counters are a measurement: from the tracer's
+    // own record of its settings, so a 0 can be read as "not recorded" rather
+    // than "nothing masked".
+    final_pd.mask_capture = workdir
+        .as_deref()
+        .and_then(turbo_tracer_shared::TurboMetadata::read_from_workdir)
+        .and_then(|m| m.mask_capture);
+    if final_pd.mask_capture == Some(false) {
+        log::warn!(
+            "the trace was recorded with mask_capture=off: vector_elements_inactive \
+             is 0 everywhere for want of data, and masked vector ops count at full width"
+        );
+    }
 
     // `--strict-trace`: a cut-short recording is reported by default, because
     // the surviving prefix is real data and a killed guest is a normal reason
@@ -1717,16 +1731,32 @@ fn resolve_trace_format(
             turbo_tracer_shared::TURBO_METADATA_FILE
         );
     }
-    let recorded = turbo_tracer_shared::TurboMetadata::read_from_workdir(&work_dir)
-        .ok_or_else(|| {
+    let meta =
+        turbo_tracer_shared::TurboMetadata::read_from_workdir(&work_dir).ok_or_else(|| {
             anyhow!(
                 "{} could not be parsed; the recording it describes is unusable \
-                 (a partial write, or a file from an incompatible turbo version) \
-                 -- re-record this trace",
+             (a partial write, or a file from an incompatible turbo version) \
+             -- re-record this trace",
                 meta_file.display()
             )
-        })?
-        .vlen_bits;
+        })?;
+    // The trace logs must be in the wire format this decoder reads. Checked
+    // here, before any decode thread starts, so the user gets one clear
+    // message; the chunk magic would refuse them too, per chunk.
+    if meta.bbt_format != turbo_tracer_shared::bbt::BBT_FORMAT_VERSION {
+        let written = match meta.bbt_format {
+            0 => "an older revision (the file predates the field)".to_string(),
+            n => format!("revision {n}"),
+        };
+        anyhow::bail!(
+            "{} says its trace was written in BBT format {written}, but this turbo \
+             reads revision {}. Re-record the trace with the tracer that matches \
+             this turbo.",
+            meta_file.display(),
+            turbo_tracer_shared::bbt::BBT_FORMAT_VERSION
+        );
+    }
+    let recorded = meta.vlen_bits;
     if recorded == 0 {
         anyhow::bail!(
             "{} records vlen_bits = 0; the VLEN this trace was recorded with cannot \
@@ -1957,6 +1987,9 @@ mod tests {
             meminfo: None,
             libs: Vec::new(),
             map_generation: 1,
+            bbt_format: turbo_tracer_shared::bbt::BBT_FORMAT_VERSION,
+            mask_capture: Some(true),
+            mem_capture: Some(true),
         }
         .write_to_workdir(dir)
         .unwrap();
@@ -2072,5 +2105,21 @@ mod tests {
         write_meta(&dir, 1024);
         resolve_trace_format(&input, None).expect("a well-formed recording resolves");
         assert_eq!(crate::common::SYSTEM_VLEN.get_bytes(), 128);
+
+        // A recording from a tracer of another wire-format revision, or one
+        // that predates the field, is refused up front with a re-record
+        // message rather than per chunk mid-decode.
+        for (format, says) in [(0, "older revision"), (1, "revision 1")] {
+            let mut meta = turbo_tracer_shared::TurboMetadata::read_from_workdir(&dir).unwrap();
+            meta.bbt_format = format;
+            meta.write_to_workdir(&dir).unwrap();
+            let err = resolve_trace_format(&input, None)
+                .expect_err("another format revision must be refused");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(says) && msg.contains("Re-record"),
+                "got: {msg}"
+            );
+        }
     }
 }

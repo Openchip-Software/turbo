@@ -16,6 +16,13 @@ pub struct PerformanceData {
     /// the data. `None` in a `perf_data*.json` written before this existed.
     #[serde(default)]
     pub vlen_bits: Option<u32>,
+    /// Whether the trace carried the lanes `v0.t` turned off, i.e. whether
+    /// `vector_elements_inactive` is a measurement. `Some(false)`: the tracer
+    /// ran with `mask_capture=off`, so every inactive counter is 0 for want of
+    /// data, not because nothing was masked. `None`: unknown (a recording from
+    /// an older tracer, or a `perf_data*.json` written before this existed).
+    #[serde(default)]
+    pub mask_capture: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, JsonSchema)]

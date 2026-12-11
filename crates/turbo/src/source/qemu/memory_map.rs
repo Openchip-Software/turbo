@@ -756,6 +756,7 @@ mod tests {
                 })
                 .collect(),
             map_generation: 1,
+            ..Default::default()
         }
         .write_to_workdir(work_dir)
         .unwrap();
