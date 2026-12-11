@@ -115,33 +115,37 @@ impl From<crate::processing::cache_model::Counts> for CacheCounts {
 
 /// Aggregated statistics for one region of interest.
 ///
-/// # Accounting model and its two known divergences from the vector spec
+/// # Accounting model and its known divergences from the vector spec
 ///
 /// Element and byte counters are derived from the decoded instruction stream
 /// plus tracked `vtype`/`vl` state. That is exact for the addressing modes and
-/// widths (see [`vector_elements_for`], [`is_indexed_mem`] and
-/// [`whole_reg_nreg_eew`]), but two spec behaviours depend on runtime state
-/// that an instruction trace does not carry. Both make counters read *high*;
-/// neither is detectable from the trace, so neither is flagged at runtime.
+/// widths (see [`crate::common::insn_class::elem_mult`],
+/// [`crate::common::insn_class::is_indexed_mem`] and
+/// [`crate::common::insn_class::whole_reg_nreg_eew`]), but some spec behaviours
+/// depend on runtime state an instruction trace does not naturally carry.
 ///
-/// ## Masking is not modelled
+/// ## Masked lanes are counted separately, bytes are not
 ///
 /// The spec opens section 7 with: vector loads and stores "only access memory
 /// or raise exceptions for active elements", and section 7.8 adds that for
 /// segment ops "masking is also applied at the level of whole segments".
 ///
-/// We count all `vl` elements regardless of `v0`, because the mask register's
-/// *contents* are architectural state that never appears in the trace. A
-/// masked op with half its elements inactive is therefore reported at full
-/// width: `load_bytes`/`store_bytes` and the `*_elements` counters all
-/// overcount, by exactly the inactive fraction. Unmasked code -- the common
-/// case in vectorised kernels, and everything in the assembly validation suite
-/// -- is unaffected.
+/// When the trace was recorded with the tracer's `mask_capture` on (the
+/// default), the plugin reads `v0` at every masked vector op and ships the
+/// number of lanes it turns off; [`RoiInfo::vector_elements_inactive`] holds
+/// the sum of those lanes, and `vector_elements - vector_elements_inactive`
+/// are the elements that really executed. The *byte* counters
+/// (`load_bytes`/`store_bytes`) still count every op at full width: the
+/// inactive lanes are a lane count, not an address set, and per-element
+/// byte-level replay of a masked op's footprint is out of scope. For an
+/// estimate of moved bytes, scale the byte counters by the same
+/// active/total element ratio.
 ///
-/// Fixing this would require either mask-value tracing from the QEMU plugin or
-/// full register-value emulation; it is not a decode-side problem.
+/// A trace recorded with `mask_capture=off` (or before the `MASK` record
+/// existed) carries no lane data, and every counter reverts to the old
+/// overcounting behaviour: full width regardless of `v0`.
 ///
-/// ## Fault-only-first VL trimming is not modelled
+/// ## Fault-only-first VL trimming is only partly modelled
 ///
 /// Section 7.7: if an element `> 0` of a `vle<eew>ff.v`/`vlseg<nf>e<eew>ff.v`
 /// faults, "the vector length vl is reduced to the index of the element that
@@ -149,13 +153,14 @@ impl From<crate::processing::cache_model::Counts> for CacheCounts {
 /// Implementations are also permitted to process fewer than `vl` elements and
 /// trim `vl` even when no exception is raised.
 ///
-/// The VL tracker only observes `vsetvl*` writes, so after such a trim its
-/// `vl` is stale: the faulting load itself and every subsequent vector op are
-/// attributed the untrimmed `vl` until the next `vsetvl*`. In practice this
-/// requires an actual fault (the fault-only-first ops exist precisely to
-/// probe for one), so it has not been observed in any workload profiled so
-/// far -- but a `while`-loop idiom built on `vle*ff` would hit it every
-/// iteration that terminates.
+/// The VL tracker takes the trimmed `vl` from the tracer's `VL` record, so the
+/// element counters see it. What it cannot see is *when* the trim happened
+/// within the load, so a masked fault-only-first load reports inactive lanes
+/// measured against the *requested* `vl` while its elements are counted at the
+/// trimmed one; the inactive count is capped at the elements counted for that
+/// execution. In practice a trim requires an actual fault (the
+/// fault-only-first ops exist precisely to probe for one), so this has not been
+/// observed in any workload profiled so far.
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, Default)]
 pub struct RoiInfo {
     /// Human readable string of the function name. May be trimmed if extremely long (..C++)
@@ -191,9 +196,23 @@ pub struct RoiInfo {
     /// Mask loads/stores contribute `ceil(vl/8)` at EEW=8. With that, every
     /// vector memory op satisfies `bytes == elements * eew/8`.
     ///
-    /// Overcounts masked ops, and fault-only-first loads that trim `vl` --
-    /// see the accounting caveats on [`RoiInfo`].
+    /// This is the *requested* element count. For a masked op it includes the
+    /// lanes `v0` turned off; [`RoiInfo::vector_elements_inactive`] reports
+    /// those, and the difference is what really executed. See the accounting
+    /// caveats on [`RoiInfo`].
     pub vector_elements: u64,
+    /// Element-lanes `v0` turned off across this scope's masked vector ops.
+    ///
+    /// The traced mask register scaled to the same element units as
+    /// [`RoiInfo::vector_elements`] (a segment op leaves `nf` fields
+    /// unexecuted per lane turned off). `vector_elements -
+    /// vector_elements_inactive` are the elements that really executed.
+    ///
+    /// Always 0 for a trace recorded without the tracer's `mask_capture` (and
+    /// for every trace recorded before this record existed), where there is no
+    /// lane data to subtract.
+    #[serde(default)]
+    pub vector_elements_inactive: u64,
 
     /// Counts Floating point instructions (scalar and vector included), += 1 per instruction
     pub float_instructions: u64,
@@ -343,6 +362,7 @@ impl PartialEq for RoiInfo {
             && self.branches == other.branches
             && self.vector_instructions == other.vector_instructions
             && self.vector_elements == other.vector_elements
+            && self.vector_elements_inactive == other.vector_elements_inactive
             && self.float_instructions == other.float_instructions
             && self.float_elements == other.float_elements
             && self.fmacc_instructions == other.fmacc_instructions
@@ -476,6 +496,7 @@ impl RoiInfo {
         if is_vector {
             self.vector_instructions += 1;
             self.vector_elements += elems;
+            self.vector_elements_inactive += delta.inactive.min(elems);
 
             // Route into the matching per-SEW histogram. Deliberately `vl`,
             // not `elems`: VL is architectural state and must not be inflated
@@ -553,6 +574,11 @@ impl RoiInfo {
         self.branches += delta.branches;
         self.vector_instructions += delta.vector_instructions;
         self.vector_elements += delta.vector_elements;
+        // Always 0: a memoized run never contains a masked op (the run caches
+        // split at `mask_pops()` classes), so there are no lanes to add here.
+        // See `RoiInfo::vector_elements_inactive`.
+        debug_assert_eq!(delta.vector_elements_inactive, 0);
+        self.vector_elements_inactive += delta.vector_elements_inactive;
         self.float_instructions += delta.float_instructions;
         self.float_elements += delta.float_elements;
         self.fmacc_instructions += delta.fmacc_instructions;
@@ -655,6 +681,7 @@ impl RoiInfo {
 
         self.vector_instructions += other.vector_instructions;
         self.vector_elements += other.vector_elements;
+        self.vector_elements_inactive += other.vector_elements_inactive;
 
         self.float_instructions += other.float_instructions;
         self.float_elements += other.float_elements;

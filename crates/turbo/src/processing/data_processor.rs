@@ -183,6 +183,46 @@ pub struct BbtBlock<'a> {
     /// vector memory op (the overwhelming majority) costs nothing here. See
     /// [`MemGroups`].
     pub mem: MemGroups<'a>,
+    /// The inactive-lane records of this block's masked vector instructions,
+    /// in program order — one per such instruction executed.
+    ///
+    /// A separate cursor from [`BbtBlock::mem`] because the two are consumed by
+    /// different walks: the groups feed the cache replay, the mask counts feed
+    /// the statistics commit, and a trace without `--cache-sim` has no replay
+    /// walk at all. Both slice the same region of the record stream.
+    pub masks: MaskCounts<'a>,
+}
+
+/// The `MASK` records following one `BLOCK` record, as raw record bytes.
+///
+/// A cursor for the same reason [`MemGroups`] is one: the consumer pairs each
+/// count with the PC it belongs to while walking the block, and most blocks
+/// have none at all. Both cursors slice the *same* region of the record stream
+/// (its extent is `MemGroups::run_length`, which accepts both record kinds for
+/// that reason) and skip over each other's words.
+#[derive(Debug, Clone, Copy)]
+pub struct MaskCounts<'a> {
+    records: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for MaskCounts<'a> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let word = word_at(self.records, self.pos)?;
+            self.pos += 4;
+            match bbt_decode(word) {
+                BbtRecord::Mask(inactive) => return Some(u64::from(inactive)),
+                // A MEM header (and its body) sits in the same region; it
+                // belongs to the memory cursor, and stepping over it keeps the
+                // two cursors independent.
+                BbtRecord::Mem { len, .. } => self.pos += 8 * len as usize,
+                _ => return None,
+            }
+        }
+    }
 }
 
 /// The `MEM` address groups following one `BLOCK` record, as raw record bytes.
@@ -252,13 +292,25 @@ impl<'a> MemGroups<'a> {
         Ok((kind, len))
     }
 
-    /// Byte length of the whole run of groups starting at `pos`, so the block's
-    /// groups can be sliced out in one pass and validated in another.
+    /// Byte length of the whole region of callback records starting at `pos`,
+    /// so it can be sliced out in one pass and validated in another.
+    ///
+    /// `MASK` words are skipped, not stopped at: a masked op that accessed
+    /// memory emits its group *then* its count, so a later op's group follows
+    /// an earlier op's count, and a walk that treated `MASK` as the end of the
+    /// run would silently drop every group after it. This *is* the block's
+    /// callback region: [`MaskCounts`] slices the same bytes and walks the same
+    /// two record kinds, so one slice serves both cursors.
     fn run_length(records: &[u8], mut pos: usize) -> Result<usize, RerfError> {
         let start = pos;
         while let Some(word) = word_at(records, pos) {
-            if !matches!(bbt_decode(word), BbtRecord::Mem { .. }) {
-                break;
+            match bbt_decode(word) {
+                BbtRecord::Mask(_) => {
+                    pos += 4;
+                    continue;
+                }
+                BbtRecord::Mem { .. } => {}
+                _ => break,
             }
             let (_, len) = Self::header(word)?;
             let end = pos + 4 + 8 * len as usize;
@@ -293,20 +345,29 @@ impl<'a> Iterator for MemGroups<'a> {
     type Item = MemGroup<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let word = word_at(self.records, self.pos)?;
-        let BbtRecord::Mem { kind, len } = bbt_decode(word) else {
-            return None;
-        };
-        // Both were validated when the run was sliced out, so a malformed group
-        // never reaches here.
-        let kind = MemGroupKind::from_u32(kind)?;
-        let body = self.pos + 4;
-        let end = body + 8 * len as usize;
-        self.pos = end;
-        Some(MemGroup {
-            kind,
-            words: &self.records[body..end],
-        })
+        loop {
+            let word = word_at(self.records, self.pos)?;
+            match bbt_decode(word) {
+                BbtRecord::Mask(_) => {
+                    // The mask cursor's word; step over it. Both kinds were
+                    // validated when the region was sliced out, so a malformed
+                    // group never reaches here.
+                    self.pos += 4;
+                    continue;
+                }
+                BbtRecord::Mem { kind, len } => {
+                    let kind = MemGroupKind::from_u32(kind)?;
+                    let body = self.pos + 4;
+                    let end = body + 8 * len as usize;
+                    self.pos = end;
+                    return Some(MemGroup {
+                        kind,
+                        words: &self.records[body..end],
+                    });
+                }
+                _ => return None,
+            }
+        }
     }
 }
 
@@ -372,6 +433,13 @@ impl<'a> Iterator for BbtBatch<'a> {
                         .to_string(),
                 )));
             }
+            BbtRecord::Mask(inactive) => {
+                return Some(Err(RerfError::trace_decoding_failed(format!(
+                    "BBT mask record ({inactive}) with no block record in front of it. \
+                     The count is emitted by a vector instruction's callback, so it \
+                     always trails the record of the block containing that instruction."
+                ))));
+            }
             BbtRecord::Reserved(w) => {
                 return Some(Err(RerfError::trace_decoding_failed(format!(
                     "BBT record {w:#010x} uses a reserved tag. PARTIAL/SYNC are \
@@ -389,17 +457,24 @@ impl<'a> Iterator for BbtBatch<'a> {
             ))));
         };
 
-        // The block's memory groups come next: an instruction callback runs
+        // The block's callback records come next: an instruction callback runs
         // after the block callback and before its own instruction, so they sit
         // between this BLOCK record and the block's trailing `vl` (if any).
-        let mem_start = self.pos;
-        let mem_len = match MemGroups::run_length(self.records, mem_start) {
+        // `MEM` groups and `MASK` counts interleave in one region, which is why
+        // both cursors slice the same bytes and skip over each other's words.
+        let region_start = self.pos;
+        let region_len = match MemGroups::run_length(self.records, region_start) {
             Ok(n) => n,
             Err(e) => return Some(Err(e)),
         };
-        self.pos += mem_len;
+        self.pos += region_len;
+        let region = &self.records[region_start..region_start + region_len];
         let mem = MemGroups {
-            records: &self.records[mem_start..mem_start + mem_len],
+            records: region,
+            pos: 0,
+        };
+        let masks = MaskCounts {
+            records: region,
             pos: 0,
         };
 
@@ -423,7 +498,13 @@ impl<'a> Iterator for BbtBatch<'a> {
             }
         }
 
-        Some(Ok(BbtBlock { id, pcs, vl, mem }))
+        Some(Ok(BbtBlock {
+            id,
+            pcs,
+            vl,
+            mem,
+            masks,
+        }))
     }
 }
 

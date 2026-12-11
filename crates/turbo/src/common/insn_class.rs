@@ -186,9 +186,43 @@ pub struct InsnClass {
     /// VLEN / EEW`, which the spec defines independently of `vtype`/`vl`.
     /// `0` for every other instruction, where the count is `elem_mult * vl`.
     pub whole_reg_elems: u32,
+    /// The `elem_mult` a traced mask count must be scaled by, i.e. whether
+    /// this class runs `vl`-bounded steps at all (a whole-register or mask
+    /// memory op runs at its own `evl` and is never `vm0`, so its traced mask
+    /// lanes -- always 0 -- scale to 0 regardless; `vl = 0` is handled by
+    /// `inactive_elems`). `0` when `vl` does not drive the element count.
+    pub mask_scale: u32,
     /// Mask load/store (`vlm.v`/`vsm.v`), which runs at `evl = ceil(vl/8)`
     /// rather than `vl`. See [`is_mask_mem`].
     pub mask_mem: bool,
+    /// `vm = 0` on a vector op whose lanes `v0` gates: never a whole-register
+    /// op (its `vm` must be 1) and never a mask load/store (which *are* the `v0`
+    /// accesses). The consumer's half of the BBT `MASK` protocol: only an op
+    /// this flags may pop a `MASK` record, and an op the trace sent one for but
+    /// that does not flag it is a hard desync error rather than a silent shift.
+    ///
+    /// Derived from the raw word's bit 25, which is only set when the caller
+    /// had the instruction's bytes: `riscv_isa` exposes no mask predicate, and
+    /// a byte-less classification (tests, `update_stats`) conservatively
+    /// answers `false` -- see [`MASK_BYTES_LOST`].
+    pub vm0: bool,
+}
+
+/// Count of classifications that had the instruction bytes *unavailable* and
+/// so could not read the `vm` bit: every one of those masked ops leaves its
+/// inactive lanes uncounted. Only the legacy byte-less constructors
+/// ([`InsnClass::from_instruction`]) ever bump it; the enricher's decode table
+/// always has the bytes. Monotonic for the process, so a caller reports the
+/// difference across its own work.
+pub static MASK_BYTES_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl InsnClass {
+    /// Whether a traced `MASK` record may pair with an execution of this
+    /// class: only a `vl`-bounded op whose lanes `v0` gates.
+    #[inline(always)]
+    pub fn mask_pops(self) -> bool {
+        self.vm0 && self.mask_scale != 0
+    }
 }
 
 // Classification flag bits for `InsnClass::flags`.
@@ -206,14 +240,83 @@ pub const IC_WHOLE_REG: u16 = 1 << 7;
 /// whose numeric suffix is the index width.
 pub const IC_INDEXED_MEM: u16 = 1 << 8;
 
+/// Whether a 32-bit instruction word is a vector op whose lanes `v0` gates --
+/// the `vm` bit clear on an op that really has one.
+///
+/// The consumer-side predicate of the BBT `MASK` protocol: it must cover
+/// exactly the union of the producer's
+/// [`turbo_tracer_shared::vmem::is_masked_compute_vec`] (its compute half) and
+/// `VecMemOp::masked` (its memory half). It deliberately decodes the raw bytes
+/// rather than asking `riscv_isa`, which exposes no mask predicate at all.
+///
+/// The word comes from the instruction's encoding, so a vector load/store
+/// (`vm` at bit 25 under the load/store-FP opcodes) is covered by the same
+/// test as an `OP-V` compute form. Two exclusions keep the producer and
+/// consumer agreeing on which ops pair with a `MASK` record:
+///
+/// - OP-V (`opcode == 0x57`) with `funct3 == 0b111` is the `vsetvl*` group and
+///   its `vm` position holds an immediate bit -- excluded, and excluded by the
+///   producer too, which never emits a `MASK` for it (its callback emits `VL`).
+/// - A mask load/store (`vlm.v`/`vsm.v`) sets bit 25 in its `lumop`, where it
+///   is not a `vm` at all, and it *is* the `v0` access -- so it never pops.
+#[inline(always)]
+pub fn word_is_vm0(word: u32) -> bool {
+    let opcode = word & 0x7f;
+    let vm = (word >> 25) & 1 == 0;
+    if opcode == 0x57 {
+        // OP-V: funct3 == 0b111 is the `vsetvl*` group, whose "vm" position
+        // holds an immediate bit -- excluded, and excluded by the producer too,
+        // which never emits a `MASK` for it (its callback emits `VL`).
+        vm && (word >> 12) & 0x7 != 0x7
+    } else if opcode == 0b000_0111 || opcode == 0b010_0111 {
+        // The vector load/store family, whose `mew` bit this rejects for the
+        // same reason `VecMemOp::decode` asserts on it.
+        vm && (word >> 12) & 0x7 != 0b010
+            && (word >> 12) & 0x7 != 0b011
+            && (word >> 12) & 0x7 != 0b100
+            && (word >> 28) & 1 == 0
+            // Whole-register unit-stride form: `mop = 00`, `lumop/sumop =
+            // 01000`. Its element count ignores `vl`, so lanes are not what
+            // it turns off, and its encoding requires `vm = 1` anyway.
+            && !((word >> 26) & 0x3 == 0b00 && (word >> 20) & 0x1f == 0b01000)
+            // Mask load/store: `mop = 00`, `lumop/sumop = 01011`. Bit 25 there
+            // is part of the `lumop`, not a mask gate.
+            && !((word >> 26) & 0x3 == 0b00 && (word >> 20) & 0x1f == 0b01011)
+    } else {
+        false
+    }
+}
+
 impl InsnClass {
     /// Classify an instruction once, reusing the exact `riscv_isa` predicates
     /// that `update_stats` previously called per execution. `vlen_bytes` is the
     /// run-fixed `SYSTEM_VLEN` (folded into `bytes_const` for whole-register and
     /// scalar memory ops so the hot path never touches the atomic).
     pub fn from_instruction(ins: &riscv_isa::Instruction, vlen_bytes: u16) -> Self {
+        Self::from_instruction_at(ins, vlen_bytes, &[])
+    }
+
+    /// [`Self::from_instruction`] with the instruction's raw encoded bytes
+    /// available, which is the form the decode table uses. The bytes are what
+    /// set [`InsnClass::vm0`]: the `vm` bit is a position in the encoding, and
+    /// the decoded variant's `vm` field is not something this crate exposes a
+    /// predicate for. A caller without the bytes (tests, `update_stats`) gets
+    /// `vm0: false` -- an op that cannot pop a `MASK` record -- and bumps
+    /// [`InsnClass::MASK_BYTES_LOST`] so the caller can say how much of a
+    /// stream could not be mask-accounted for want of bytes.
+    pub fn from_instruction_at(
+        ins: &riscv_isa::Instruction,
+        vlen_bytes: u16,
+        ins_bytes: &[u8],
+    ) -> Self {
         let is_vector = ins.vector();
         let is_whole = ins.is_whole_register_instruction();
+        // Whether the caller had the encoding. A vector op classified without
+        // it cannot have its `vm` read, so count the lost mask information.
+        let have_bytes = !ins_bytes.is_empty();
+        if is_vector && !have_bytes {
+            MASK_BYTES_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let is_load = ins.load();
         let is_store = ins.store();
         let is_mem = is_load || is_store;
@@ -278,7 +381,24 @@ impl InsnClass {
             bytes_runtime,
             elem_mult,
             whole_reg_elems,
+            mask_scale: if whole_reg_elems != 0 || is_mask_mem(ins) {
+                0
+            } else {
+                elem_mult
+            },
             mask_mem: is_mask_mem(ins),
+            // The raw word, not the decoded variant: see `word_is_vm0`. A
+            // compressed instruction is never an OP-V word, so a 2-byte site
+            // can only ever produce this by its first half matching a vector
+            // encoding, which it cannot.
+            vm0: is_vector
+                && !is_whole
+                && !is_mask_mem(ins)
+                && have_bytes
+                && ins_bytes
+                    .get(..4)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .is_some_and(|w| word_is_vm0(u32::from_le_bytes(w))),
         }
     }
 
@@ -328,6 +448,13 @@ pub struct InsnDelta {
     pub elems: u64,
     /// Bytes loaded or stored by this execution.
     pub bytes_moved: u64,
+    /// Lanes `v0.t` turned off on this execution, in **elements**: the traced
+    /// lane count scaled by the same `elem_mult` as `elems` (a segment op
+    /// leaves `nf` fields unexecuted per lane turned off), or 0 whenever the
+    /// execution has no traced mask -- an unmasked op, a whole-register op, a
+    /// mask memory op, or any op in a trace produced before the `MASK` record
+    /// existed. `elems - inactive` are the elements that really executed.
+    pub inactive: u64,
     /// Live SEW encoding (0..=3 for e8/e16/e32/e64), for histogram routing.
     pub sew: Option<u8>,
     /// Live LMUL in `vtype` encoding, for histogram routing.
@@ -383,8 +510,29 @@ impl InsnDelta {
             vl,
             elems,
             bytes_moved,
+            // No traced mask at the per-instruction derivation site; the
+            // commit paths fill this in when the stream carried one for this
+            // execution (see the enricher's mask queue).
+            inactive: 0,
             sew: current_sew,
             lmul: current_lmul.map(|l| l.to_vlmul()),
         }
+    }
+}
+
+/// Lanes `v0.t` turned off, scaled to the same element units as
+/// [`InsnDelta::elems`]: a segment op leaves `nf` fields unexecuted per lane
+/// turned off, and nothing that does not run `vl`-bounded steps (whole-register
+/// ops, which are never masked by encoding) can have a traced mask at all --
+/// hence `vl = 0` contributing 0 whatever `inactive` claims.
+///
+/// Shared by the delta paths and both run caches so the scaling rule exists
+/// exactly once and the fast and slow paths cannot drift on it.
+#[inline(always)]
+pub fn inactive_elems(class: &InsnClass, vl: u64, inactive_lanes: u64) -> u64 {
+    if vl == 0 {
+        0
+    } else {
+        inactive_lanes * class.mask_scale as u64
     }
 }

@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 /// BBT (basic-block-trace) encoder state: per-hart record log, dictionary
 /// bookkeeping, and ROI side-channel buffering.
 use turbo_tracer_shared::bbt::{
-    bbt_vl, encode_chunk_into, push_mem_group, MemGroupKind, BBT_CHUNK_HEADER_BYTES,
+    bbt_mask, bbt_vl, encode_chunk_into, push_mem_group, MemGroupKind, BBT_CHUNK_HEADER_BYTES,
 };
 use turbo_tracer_shared::{BatchExtrasRef, RecordLogWriter, RoiRtMarker};
 
@@ -318,6 +318,8 @@ struct WriteStats {
     vl_since_last_flush: u64,
     /// `MEM` address groups appended (one per vector memory instruction).
     mem_groups: u64,
+    /// `MASK` record words appended (4 bytes each, one per masked vector op).
+    mask_records: u64,
     /// `ADDR` half-words appended (two per captured address or stride).
     addr_records: u64,
     /// `MEM` + `ADDR` words appended since the last flush; reset per window.
@@ -334,7 +336,11 @@ struct WriteStats {
 
 impl WriteStats {
     fn record_bytes(&self) -> u64 {
-        4 * (self.block_records + self.vl_records + self.mem_groups + self.addr_records)
+        4 * (self.block_records
+            + self.vl_records
+            + self.mask_records
+            + self.mem_groups
+            + self.addr_records)
     }
 }
 
@@ -484,6 +490,22 @@ impl TraceEncoder {
         self.stats.mem_words_since_last_flush += 1 + 2 * values.len() as u64;
     }
 
+    /// Record one masked vector instruction's inactive-lane count.
+    ///
+    /// Like [`Self::record_mem_group`], this is called from that instruction's
+    /// execute callback (or, for a masked block terminator, the same deferred
+    /// callback its addresses would use), so the record lands after the
+    /// `BLOCK` record of the block containing it and in program order. Unlike
+    /// `record_vl`, it is not held back at a window cut: it can only follow its
+    /// own instruction's records, and a window only ever cuts before a `BLOCK`
+    /// record.
+    #[inline]
+    pub fn record_mask(&mut self, inactive: u64) {
+        self.records
+            .extend_from_slice(&bbt_mask(inactive).to_le_bytes());
+        self.stats.mask_records += 1;
+    }
+
     /// Hand this window's records, together with any dictionary entries interned
     /// since the last flush, to this hart's writer thread.
     ///
@@ -622,6 +644,7 @@ impl TraceEncoder {
                 4 * (s.mem_groups + s.addr_records),
                 s.mem_groups,
             ),
+            ("bbt mask counts", 4 * s.mask_records, s.mask_records),
             ("bbt block descriptors", s.dict_bytes, s.dict_entries),
             ("bbt chunk headers", s.chunk_header_bytes, s.batches),
             ("envelope + roi markers", envelope, s.roi_markers),

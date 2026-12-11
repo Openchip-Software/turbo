@@ -69,6 +69,11 @@ pub struct TraceReport {
     pub mem_groups: u64,
     /// Address half-words, i.e. two per captured address or stride.
     pub addr_records: u64,
+    /// Mask records: one per masked vector instruction execution, holding the
+    /// number of lanes `v0` turned off.
+    pub mask_records: u64,
+    /// Sum of the inactive-lane payloads, i.e. total lanes turned off.
+    pub mask_lanes_off: u64,
     pub reserved_records: u64,
 
     pub dict_bytes: u64,
@@ -106,6 +111,7 @@ impl TraceReport {
             + self.vl_records
             + self.mem_groups
             + self.addr_records
+            + self.mask_records
             + self.reserved_records)
     }
 
@@ -145,6 +151,7 @@ impl TraceReport {
                 self.block_records,
             ),
             ("bbt vl values", 4 * self.vl_records, self.vl_records),
+            ("bbt mask values", 4 * self.mask_records, self.mask_records),
             (
                 "bbt memory addresses",
                 4 * (self.mem_groups + self.addr_records),
@@ -236,6 +243,8 @@ impl TraceReport {
 
         self.block_records += other.block_records;
         self.vl_records += other.vl_records;
+        self.mask_records += other.mask_records;
+        self.mask_lanes_off += other.mask_lanes_off;
         self.mem_groups += other.mem_groups;
         self.addr_records += other.addr_records;
         self.reserved_records += other.reserved_records;
@@ -454,6 +463,10 @@ pub fn inspect_trace_file_with_progress(
                             }
                         }
                         BbtRecord::Vl(_) => r.vl_records += 1,
+                        BbtRecord::Mask(lanes) => {
+                            r.mask_records += 1;
+                            r.mask_lanes_off += u64::from(lanes);
+                        }
                         BbtRecord::Mem { .. } => r.mem_groups += 1,
                         BbtRecord::Addr(_) => r.addr_records += 1,
                         BbtRecord::Reserved(_) => r.reserved_records += 1,

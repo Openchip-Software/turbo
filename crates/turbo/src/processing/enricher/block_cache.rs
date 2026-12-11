@@ -68,6 +68,11 @@ struct BlockInfo {
     /// The block in commit order: memoizable stretches, and the individual
     /// instructions that must go through the per-instruction path.
     segments: Vec<Segment>,
+    /// How many of the block's instructions are masked vector ops that pop a
+    /// `MASK` record (see [`crate::common::InsnClass::mask_pops`]). Counted
+    /// once at intern so `commit_block` can route a `mask_capture=off` trace's
+    /// masked blocks per-PC without walking the instructions per execution.
+    masked_ops: u64,
 }
 
 /// A stretch of the block, in commit order.
@@ -186,6 +191,17 @@ impl BlockCache {
         }
     }
 
+    /// How many masked vector ops block `id` contains, i.e. how many `MASK`
+    /// records one execution of it would carry. `0` for the overwhelming
+    /// majority of blocks. Only meaningful for an interned block; `0` otherwise
+    /// (an uninterned block has no memo and routes per-PC anyway).
+    pub fn block_masked_ops(&self, id: u32) -> u64 {
+        match self.blocks.get(id as usize) {
+            Some(Some(Some(info))) => info.masked_ops,
+            _ => 0,
+        }
+    }
+
     /// The aggregate for segment `si` of block `id` at `key`, counting one
     /// execution of it.
     ///
@@ -291,10 +307,20 @@ impl BlockCache {
         let mut segments: Vec<Segment> = Vec::new();
         let mut run_off: u16 = 0;
         let mut insns: Vec<RunInsn> = Vec::new();
+        let mut masked_ops: u64 = 0;
         for (i, &pc) in pcs.iter().enumerate() {
             let (ins, bytes, class, marker) =
                 decoder.get_instruction_class_and_marker_at(pc).ok()?;
-            if marker.is_some() || writes_vl(&ins) {
+            if class.mask_pops() {
+                masked_ops += 1;
+            }
+            // A `MASK` record must pair with *its* execution, so a masked vector
+            // op is split out like a `vsetvl*`: its class pops at exactly the
+            // moment `commit_one` runs it, and a memoized segment applies no
+            // per-instruction deltas and pops nothing, so letting one inside a
+            // segment would strand its record and misattribute every later one.
+            // `RunCache::build_run` applies the same rule to the E-Trace path.
+            if marker.is_some() || writes_vl(&ins) || class.mask_pops() {
                 if !insns.is_empty() {
                     segments.push(Segment::Run(RunSeg {
                         off: run_off,
@@ -327,6 +353,7 @@ impl BlockCache {
             func,
             pcs: pcs.to_vec().into_boxed_slice(),
             segments,
+            masked_ops,
         })
     }
 
