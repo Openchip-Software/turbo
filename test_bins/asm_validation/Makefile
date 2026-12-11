@@ -40,7 +40,8 @@ MEMORY_SRCS := \
 	memory/membench_loads \
 	memory/membench_stores \
 	memory/vmask_inactive_garbage \
-	memory/vmask_mem_compute
+	memory/vmask_mem_compute \
+	memory/vmask_segment_indexed
 
 MIXED_SRCS := \
 	mixed/stream_triad \
@@ -143,6 +144,9 @@ $(OUTPUT_DIR)/vmask_inactive_garbage.riscv: memory/vmask_inactive_garbage.S | $(
 	$(CC) $(ARCH) $(CFLAGS) $< -o $@
 
 $(OUTPUT_DIR)/vmask_mem_compute.riscv: memory/vmask_mem_compute.S | $(OUTPUT_DIR)
+	$(CC) $(ARCH) $(CFLAGS) $< -o $@
+
+$(OUTPUT_DIR)/vmask_segment_indexed.riscv: memory/vmask_segment_indexed.S | $(OUTPUT_DIR)
 	$(CC) $(ARCH) $(CFLAGS) $< -o $@
 
 $(OUTPUT_DIR)/vzvbb_ops.riscv: vector_arithmetic/vzvbb_ops.S | $(OUTPUT_DIR)

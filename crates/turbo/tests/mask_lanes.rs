@@ -181,3 +181,29 @@ fn masked_ops_at_vl_zero_still_carry_their_record() {
     let per_pc = inactive_by_pc(&run, "vl8_ops");
     assert_eq!(per_pc.values().copied().collect::<Vec<_>>(), vec![400]);
 }
+
+/// A lane turned off on a segment op skips its whole segment: the inactive
+/// count is scaled by `nf`, in the same units as `vector_elements`. An indexed
+/// op beside it counts plain lanes.
+#[test]
+fn masked_segment_lanes_scale_by_nf() {
+    let run = run_kernel("segment_indexed", "vmask_segment_indexed", &[]);
+    assert_eq!(
+        elems(&run, "masked_segment"),
+        (100 * 2 * 8, 100 * 2 * 4),
+        "vlseg2e64.v v0.t: 2 fields per lane, 4 lanes off"
+    );
+    assert_eq!(
+        elems(&run, "masked_indexed"),
+        (100 * 8, 100 * 4),
+        "vluxei64.v v0.t: 4 lanes off"
+    );
+    for (func, inactive) in [("masked_segment", 800), ("masked_indexed", 400)] {
+        let per_pc = inactive_by_pc(&run, func);
+        assert_eq!(
+            per_pc.values().copied().collect::<Vec<_>>(),
+            vec![inactive],
+            "{func}: {per_pc:#x?}"
+        );
+    }
+}
