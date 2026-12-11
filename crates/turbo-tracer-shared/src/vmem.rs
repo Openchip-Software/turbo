@@ -144,6 +144,63 @@ pub fn is_masked_compute_vec(insn: u32) -> bool {
         && !is_v0_operand_compute(insn)
 }
 
+/// Where the tracer emits the BBT `MASK` record for an instruction, if at all.
+///
+/// The single statement of the `MASK` pairing protocol: the producer registers
+/// its callbacks from this, and the consumer pops a record at every execution
+/// of an instruction for which [`mask_gates_lanes`] holds. The two sides
+/// cannot disagree on which instructions carry a record, because the consumer
+/// predicate is defined as "this returns anything but `None`".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskSite {
+    /// No `v0` lane gate: unmasked, a whole-register or mask load/store, a
+    /// carry/merge op, or not a vector op at all.
+    None,
+    /// A masked vector memory op in a run with `mem_capture` on: its address
+    /// capture callback already reads `v0` and emits the record after the
+    /// op's `MEM` group.
+    MemCapture,
+    /// Any other masked op -- a compute op, or a masked memory op with
+    /// `mem_capture` off -- gets a callback of its own that reads `v0`.
+    Own,
+}
+
+/// [`MaskSite`] for the instruction word `insn`, given the run's `mem_capture`.
+///
+/// Never panics on an arbitrary word (the consumer classifies every word of an
+/// executable section): a load/store word with the reserved `mew` bit set is
+/// refused here rather than handed to [`VecMemOp::decode`], which asserts on it.
+pub fn mask_site(insn: u32, mem_capture: bool) -> MaskSite {
+    let opcode = insn & 0x7f;
+    if opcode == 0b000_0111 || opcode == 0b010_0111 {
+        if (insn >> 28) & 1 == 1 {
+            return MaskSite::None;
+        }
+        return match VecMemOp::decode(insn) {
+            Some(op) if op.masked && op.mode != VecMemMode::Mask => {
+                if mem_capture {
+                    MaskSite::MemCapture
+                } else {
+                    MaskSite::Own
+                }
+            }
+            _ => MaskSite::None,
+        };
+    }
+    if is_masked_compute_vec(insn) {
+        MaskSite::Own
+    } else {
+        MaskSite::None
+    }
+}
+
+/// Whether `v0.t` gates the lanes of `insn`, i.e. whether every execution of
+/// it carries exactly one BBT `MASK` record (with lane capture on). Independent
+/// of `mem_capture`, which only moves *where* the record is emitted.
+pub fn mask_gates_lanes(insn: u32) -> bool {
+    mask_site(insn, false) != MaskSite::None
+}
+
 /// Whether an `OP-V` word is one of the ops whose `vm = 0` encoding makes `v0`
 /// a carry/borrow or select *input* instead of a mask: `vadc`, `vmadc`, `vsbc`,
 /// `vmsbc`, `vmerge` and `vfmerge` (RVV 1.0 sections 11.4, 11.15 and 13.15).
@@ -542,6 +599,42 @@ mod tests {
         assert!(!is_masked_compute_vec(vle_masked));
         // Neither does any non-OP-V word, nor a masked scalar add (`addi`).
         assert!(!is_masked_compute_vec(0x0000_0013));
+    }
+
+    /// The record site moves with `mem_capture` for a masked memory op and
+    /// for nothing else, and the gated set never depends on it.
+    #[test]
+    fn mask_site_covers_every_masked_op_in_both_capture_modes() {
+        let vle_masked = (5 << 15) | (0b111 << 12) | LOAD_FP; // vle64.v v0.t
+        let vse_masked = (5 << 15) | (0b111 << 12) | STORE_FP; // vse64.v v0.t
+        let vlse_masked = (0b10 << 26) | (6 << 20) | (5 << 15) | (0b111 << 12) | LOAD_FP;
+        let vluxei_masked = (0b01 << 26) | (8 << 20) | (5 << 15) | (0b111 << 12) | LOAD_FP;
+        let vadd_masked: u32 = (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
+        for w in [vle_masked, vse_masked, vlse_masked, vluxei_masked] {
+            assert_eq!(mask_site(w, true), MaskSite::MemCapture, "{w:#010x}");
+            assert_eq!(mask_site(w, false), MaskSite::Own, "{w:#010x}");
+            assert_eq!(
+                mask_site(w | (1 << 25), false),
+                MaskSite::None,
+                "{w:#010x} unmasked"
+            );
+            assert!(mask_gates_lanes(w));
+        }
+        assert_eq!(mask_site(vadd_masked, true), MaskSite::Own);
+        assert_eq!(mask_site(vadd_masked, false), MaskSite::Own);
+        // vlm.v with the vm position clear, vl1r.v likewise, a vsetvli, a
+        // vmerge, and a scalar fld: no record either way.
+        let vlm = (0b01011 << 20) | (5 << 15) | LOAD_FP;
+        let vl1r = (0b01000 << 20) | (5 << 15) | LOAD_FP;
+        let vsetvli = (5 << 15) | (0b111 << 12) | (6 << 7) | 0x57;
+        let vmerge = (0b010111 << 26) | (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
+        let fld = (5 << 15) | (0b011 << 12) | LOAD_FP;
+        for w in [vlm, vl1r, vsetvli, vmerge, fld] {
+            assert_eq!(mask_site(w, true), MaskSite::None, "{w:#010x}");
+            assert_eq!(mask_site(w, false), MaskSite::None, "{w:#010x}");
+        }
+        // A reserved-`mew` load word is refused, not a panic.
+        assert_eq!(mask_site(vle_masked | (1 << 28), true), MaskSite::None);
     }
 
     /// `vm = 0` on a carry/merge op reads `v0` as data: every lane runs. The

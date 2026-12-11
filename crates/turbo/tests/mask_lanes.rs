@@ -93,3 +93,69 @@ fn carry_and_merge_ops_turn_no_lanes_off() {
         "no carry/merge PC may report inactive elements"
     );
 }
+
+/// The inactive counts `vmask_mem_compute` must report, per function, and the
+/// one masked op's count at each function's own PC.
+const MEM_COMPUTE_COUNTS: [(&str, u64); 3] = [
+    ("masked_load", 100 * 4),
+    ("masked_add", 100 * 7),
+    ("masked_store", 100 * 4),
+];
+
+/// Assert `vmask_mem_compute`'s counts on `run`: each masked op's own count,
+/// at its own PC and in its own function.
+fn assert_mem_compute_counts(run: &TestRun, what: &str) {
+    for (func, inactive) in MEM_COMPUTE_COUNTS {
+        assert_eq!(
+            function(run, func).vector_elements_inactive,
+            inactive,
+            "{what}: function {func}"
+        );
+        let per_pc = inactive_by_pc(run, func);
+        assert_eq!(
+            per_pc.values().copied().collect::<Vec<_>>(),
+            vec![inactive],
+            "{what}: the one masked op of {func} carries its count: {per_pc:#x?}"
+        );
+    }
+}
+
+/// A masked load, compute op and store in one block, under three different
+/// `v0` values: each op's count lands on that op. With `mem_capture` on, the
+/// load and store emit their records from the address capture callback and
+/// the compute op from its own.
+#[test]
+fn masked_memory_and_compute_counts_land_on_their_own_ops() {
+    let run = run_kernel("mem_compute", "vmask_mem_compute", &[]);
+    assert_mem_compute_counts(&run, "mem_capture=on");
+}
+
+/// The same kernel with address capture off. The masked load and store have no
+/// capture callback to ride, so they need a `MASK` callback of their own --
+/// without one, the load claimed the add's count (700) and the add and store
+/// claimed nothing.
+#[test]
+fn masked_memory_counts_survive_mem_capture_off() {
+    let run = run_kernel(
+        "mem_compute_no_mem_capture",
+        "vmask_mem_compute",
+        &["mem_capture=off"],
+    );
+    assert_mem_compute_counts(&run, "mem_capture=off");
+}
+
+/// With lane capture off no op may report anything -- in particular the
+/// address capture callbacks must not keep emitting records for the memory
+/// ops, which a compute op earlier in the block would then claim.
+#[test]
+fn mask_capture_off_reports_no_inactive_lanes() {
+    let run = run_kernel(
+        "mem_compute_no_mask_capture",
+        "vmask_mem_compute",
+        &["mask_capture=off"],
+    );
+    for (func, _) in MEM_COMPUTE_COUNTS {
+        assert_eq!(function(&run, func).vector_elements_inactive, 0, "{func}");
+        assert!(inactive_by_pc(&run, func).is_empty(), "{func}");
+    }
+}

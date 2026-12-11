@@ -243,54 +243,15 @@ pub const IC_INDEXED_MEM: u16 = 1 << 8;
 /// Whether a 32-bit instruction word is a vector op whose lanes `v0` gates --
 /// the `vm` bit clear on an op that really has one.
 ///
-/// The consumer-side predicate of the BBT `MASK` protocol: it must cover
-/// exactly the union of the producer's
-/// [`turbo_tracer_shared::vmem::is_masked_compute_vec`] (its compute half) and
-/// `VecMemOp::masked` (its memory half). It deliberately decodes the raw bytes
-/// rather than asking `riscv_isa`, which exposes no mask predicate at all.
-///
-/// The word comes from the instruction's encoding, so a vector load/store
-/// (`vm` at bit 25 under the load/store-FP opcodes) is covered by the same
-/// test as an `OP-V` compute form. Two exclusions keep the producer and
-/// consumer agreeing on which ops pair with a `MASK` record:
-///
-/// - OP-V (`opcode == 0x57`) with `funct3 == 0b111` is the `vsetvl*` group and
-///   its `vm` position holds an immediate bit -- excluded, and excluded by the
-///   producer too, which never emits a `MASK` for it (its callback emits `VL`).
-/// - A mask load/store (`vlm.v`/`vsm.v`) leaves the `vm` position 0 (its
-///   `lumop`/`sumop` lives at bits 24:20, below it), so the bit alone would
-///   call it gated -- but it *is* the `v0` access and runs at `evl`, so it is
-///   excluded by form and never pops.
+/// The consumer-side predicate of the BBT `MASK` protocol, and by construction
+/// the producer's: it is [`turbo_tracer_shared::vmem::mask_gates_lanes`], the
+/// set of instructions for which the tracer's `mask_site` registers a record
+/// in *either* `mem_capture` mode. It excludes the `vsetvl*` group, whole-
+/// register and mask loads/stores, and the carry/merge ops whose `vm = 0`
+/// makes `v0` a data operand.
 #[inline(always)]
 pub fn word_is_vm0(word: u32) -> bool {
-    let opcode = word & 0x7f;
-    let vm = (word >> 25) & 1 == 0;
-    if opcode == 0x57 {
-        // OP-V: exactly the producer's compute predicate. It excludes the
-        // `vsetvl*` group (funct3 == 0b111, whose "vm" position holds an
-        // immediate bit) and the carry/merge ops whose `vm = 0` makes `v0` a
-        // data operand -- all of their lanes execute.
-        turbo_tracer_shared::vmem::is_masked_compute_vec(word)
-    } else if opcode == 0b000_0111 || opcode == 0b010_0111 {
-        // The vector load/store family, whose `mew` bit this rejects for the
-        // same reason `VecMemOp::decode` asserts on it.
-        vm && (word >> 12) & 0x7 != 0b010
-            && (word >> 12) & 0x7 != 0b011
-            && (word >> 12) & 0x7 != 0b100
-            && (word >> 28) & 1 == 0
-            // Whole-register unit-stride form: `mop = 00`, `lumop/sumop =
-            // 01000`. Its element count ignores `vl`, so lanes are not what
-            // it turns off. Its encoding also sets the `vm` position to 1,
-            // but the whole-register store's `sumop` leaves it 0, so the
-            // exclusion here is by form, not by the bit.
-            && !((word >> 26) & 0x3 == 0b00 && (word >> 20) & 0x1f == 0b01000)
-            // Mask load/store: `mop = 00`, `lumop/sumop = 01011`, which never
-            // reaches the `vm` position at bit 25, so without this form test
-            // the cleared bit alone would wrongly call it gated.
-            && !((word >> 26) & 0x3 == 0b00 && (word >> 20) & 0x1f == 0b01011)
-    } else {
-        false
-    }
+    turbo_tracer_shared::vmem::mask_gates_lanes(word)
 }
 
 impl InsnClass {
@@ -669,24 +630,14 @@ mod tests {
 
     #[test]
     fn word_is_vm0_agrees_with_the_producer_predicates() {
-        use turbo_tracer_shared::vmem::{is_masked_compute_vec, VecMemMode, VecMemOp};
+        use turbo_tracer_shared::vmem::{mask_site, MaskSite};
 
-        // The consumer's predicate must match the producer's *poppable* set
-        // exactly, so this mirrors the tracer's site-time gate (lib.rs, the
-        // mask-capture condition) word for word:
-        //
-        //   mask_capture && vec_mem_op.as_ref().is_none_or(|op| !(mem_capture &&
-        //   op.masked)) && is_masked_compute_vec(word)
-        //
-        // -- a compute-only trace (the BBT default, `mem_capture=off`) sends a
-        // MASK for every masked compute op and none via the memory path -- or
-        // a masked memory op the capture path skipped because it accessed
-        // nothing. In both configs the producer never pops for a *mask* load/
-        // store (`vlm.v`/`vsm.v`): it is the `v0` access itself, so its
-        // cleared vm position must not read as gated -- hence the Mode::Mask
-        // exclusion, shared with `riscv_isa`'s class in `mask_scale`.
-        // Disagreement in either direction desynchronises the pairing, so
-        // this runs over every word shape above plus each vm position toggled.
+        // The consumer pops a MASK record exactly where the producer emits
+        // one, in *both* mem_capture modes: `mask_site` only moves the record
+        // between the capture callback and an own callback, and must never
+        // drop or add one. Disagreement in either direction desynchronises
+        // the pairing, so this runs over every word shape above plus each vm
+        // position toggled.
         for word in [
             VSETVLI,
             VL1R,
@@ -703,16 +654,14 @@ mod tests {
             ADDI,
         ] {
             for w in [word, word | (1 << 25), word & !(1 << 25)] {
-                let op = VecMemOp::decode(w);
-                let poppable_mem = op.as_ref().is_some_and(|o| {
-                    o.masked && o.mode != VecMemMode::Mask && o.accesses_nothing(8, &[0])
-                });
-                let producer = (op.is_none() && is_masked_compute_vec(w)) || poppable_mem;
-                assert_eq!(
-                    word_is_vm0(w),
-                    producer,
-                    "{w:#010x}: consumer and producer disagree on the mask pairing"
-                );
+                for mem_capture in [true, false] {
+                    assert_eq!(
+                        word_is_vm0(w),
+                        mask_site(w, mem_capture) != MaskSite::None,
+                        "{w:#010x} (mem_capture={mem_capture}): consumer and producer \
+                         disagree on the mask pairing"
+                    );
+                }
             }
         }
     }
