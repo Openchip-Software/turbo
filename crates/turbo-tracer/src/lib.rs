@@ -75,7 +75,7 @@ use qemu_plugin::{
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1408,11 +1408,16 @@ struct TurboTracePlugin {
     /// without re-querying the QEMU plugin API. `None` until the first vCPU
     /// init.
     meminfo: Option<turbo_tracer_shared::MemMapInfo>,
-    /// Host mappings of this QEMU process, `(start, end, anonymous)`, parsed
-    /// from `/proc/self/maps` and re-read whenever a host address misses. In
-    /// user mode guest memory is host memory, so a block whose host address is
-    /// in an anonymous mapping is code no file holds: a JIT buffer.
+    /// Host mappings of this QEMU process, `(start, end, jit)`, parsed from
+    /// `/proc/self/maps` and re-read whenever a host address misses. In user
+    /// mode guest memory is host memory, so a block whose host address is in
+    /// a mapping no readable file backs is a JIT buffer (see
+    /// [`turbo_tracer_shared::jitdump::is_jit_backing`]).
     host_maps: Vec<(u64, u64, bool)>,
+    /// `<workdir>/jit/turbo-jit-<pid>.dump`, opened on the first JIT block.
+    jit_dump: Option<turbo_tracer_shared::jitdump::JitDumpWriter>,
+    /// Names the guest JIT publishes for its code (perf map, jitdump).
+    jit_namer: Option<turbo_tracer_shared::jitdump::JitNamer>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,6 +1526,8 @@ impl Default for TurboTracePlugin {
             mask_capture: true,
             meminfo: None,
             host_maps: Vec::new(),
+            jit_dump: None,
+            jit_namer: None,
         }
     }
 }
@@ -1712,6 +1719,14 @@ impl Register for TurboTracePlugin {
         };
         println!("  vl_verify: {vl_verify:?}");
 
+        // JIT code is dumped per run: drop whatever an earlier run in this
+        // workdir left, so no stale record can name or supply this run's code.
+        if let Err(e) = turbo_tracer_shared::jitdump::reset_jit_dir(&workdir) {
+            log::warn!("jitdump: could not clear {}/jit: {e}", workdir.display());
+        }
+        self.jit_namer = Some(turbo_tracer_shared::jitdump::JitNamer::new(
+            turbo_tracer_shared::jitdump::perf_map_path(std::process::id()),
+        ));
         self.workdir = workdir;
         self.run_id = run_id;
         self.flush_interval = flush_interval;
@@ -2034,7 +2049,29 @@ impl TurboTracePlugin {
                 self.mask_site_of(insn) != MaskSite::None,
             ));
         }
-        let hash = turbo_tracer_shared::fnv1a_hash_64(&self.bbt_hash_buf);
+        // Code in JIT memory: its name (the guest JIT's, else its mapping's)
+        // is part of its identity, so a buffer reused for another kernel gets
+        // new block IDs even where the bytes repeat, and each ID keeps one name.
+        let jit = if !self.in_main_code(start_pc) && !self.in_vdso(start_pc) {
+            let haddr = instructions[0].haddr();
+            self.jit_host_mapping(haddr).map(|(lo, hi)| {
+                // The mapping in guest addresses: guest and host differ by a
+                // constant offset (guest_base) in user mode.
+                let guest_lo = start_pc.wrapping_sub(haddr - lo);
+                self.jit_namer
+                    .as_mut()
+                    .and_then(|n| n.lookup(start_pc))
+                    .unwrap_or_else(|| format!("[jit {guest_lo:#x}+{:#x}]", hi - lo))
+            })
+        } else {
+            None
+        };
+        let hash = match &jit {
+            None => turbo_tracer_shared::fnv1a_hash_64(&self.bbt_hash_buf),
+            Some(name) => turbo_tracer_shared::fnv1a_hash_64(
+                &[self.bbt_hash_buf.as_slice(), &[0], name.as_bytes()].concat(),
+            ),
+        };
 
         if let Some(&id) = self.bbt_ids.get(&(start_pc, hash)) {
             return id;
@@ -2053,16 +2090,12 @@ impl TurboTracePlugin {
         // from these bytes, by block ID, only where they differ.
         self.bbt_ids.insert((start_pc, hash), id);
         let ship_code = !self.bbt_start_pcs.insert(start_pc) || !self.in_main_code(start_pc);
-        // Code from anonymous memory is also dumped to `<workdir>/jit/` as a
+        // Code from JIT memory is also dumped to `<workdir>/jit/` as a
         // perf jitdump, the vDSO dump's twin: a consumer that meets such a block
         // without dictionary bytes (or a human with `perf`/`objdump`) can still
         // read it.
-        if ship_code
-            && !self.in_main_code(start_pc)
-            && !self.in_vdso(start_pc)
-            && self.is_anonymous_host(instructions[0].haddr())
-        {
-            self.dump_jit_code(id, start_pc);
+        if let Some(name) = jit {
+            self.dump_jit_code(id, start_pc, name);
         }
         {
             let mut log = self.bbt_dict_log.lock().unwrap();
@@ -2079,52 +2112,106 @@ impl TurboTracePlugin {
             .is_some_and(|m| m.vdso_addr <= pc && pc < m.vdso_addr + m.vdso_size)
     }
 
-    /// Whether host address `haddr` lies in an anonymous mapping (no backing
-    /// file). `false` when it cannot be told, so nothing is dumped by mistake.
-    fn is_anonymous_host(&mut self, haddr: u64) -> bool {
+    /// The host mapping `(start, end)` holding `haddr` if it is JIT memory.
+    /// `None` when it cannot be told, so nothing is dumped by mistake.
+    fn jit_host_mapping(&mut self, haddr: u64) -> Option<(u64, u64)> {
         let find = |maps: &[(u64, u64, bool)]| {
             maps.iter()
                 .find(|&&(lo, hi, _)| lo <= haddr && haddr < hi)
-                .map(|m| m.2)
+                .copied()
         };
-        if let Some(anon) = find(&self.host_maps) {
-            return anon;
-        }
-        self.host_maps = std::fs::read_to_string("/proc/self/maps")
-            .map(|text| {
-                text.lines()
-                    .filter_map(|line| {
-                        let mut f = line.split_whitespace();
-                        let (lo, hi) = f.next()?.split_once('-')?;
-                        let path = f.nth(4).unwrap_or("");
-                        // `[heap]`/`[stack]` are anonymous too; a real file is
-                        // an absolute path.
-                        Some((
-                            u64::from_str_radix(lo, 16).ok()?,
-                            u64::from_str_radix(hi, 16).ok()?,
-                            !path.starts_with('/'),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        find(&self.host_maps).unwrap_or(false)
+        let hit = match find(&self.host_maps) {
+            Some(m) => Some(m),
+            None => {
+                self.reread_host_maps();
+                find(&self.host_maps)
+            }
+        };
+        hit.and_then(|(lo, hi, jit)| jit.then_some((lo, hi)))
     }
 
-    /// Write block `id` (whose bytes are in `bbt_hash_buf`) to
-    /// `<workdir>/jit/jit_0x<start>_0x<end>_<id>.jitdump`.
-    fn dump_jit_code(&self, id: u32, start_pc: u64) {
-        use turbo_tracer_shared::jitdump::{write_jitdump, JitCode};
+    /// Re-read `/proc/self/maps`; also registers any guest jitdump marker
+    /// mapping (`jit-<pid>.dump`) with the namer.
+    fn reread_host_maps(&mut self) {
+        let Ok(text) = std::fs::read_to_string("/proc/self/maps") else {
+            return;
+        };
+        self.host_maps.clear();
+        for line in text.lines() {
+            let mut f = line.splitn(6, char::is_whitespace);
+            let Some((lo, hi)) = f.next().and_then(|r| r.split_once('-')) else {
+                continue;
+            };
+            let path = f.nth(4).unwrap_or("").trim();
+            let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16))
+            else {
+                continue;
+            };
+            if turbo_tracer_shared::jitdump::is_guest_jitdump_path(path) {
+                if let Some(n) = self.jit_namer.as_mut() {
+                    n.add_jitdump(PathBuf::from(path));
+                }
+            }
+            self.host_maps
+                .push((lo, hi, turbo_tracer_shared::jitdump::is_jit_backing(path)));
+        }
+    }
+
+    /// Append block `id` (whose bytes are in `bbt_hash_buf`) to
+    /// `<workdir>/jit/turbo-jit-<pid>.dump` under `name`.
+    fn dump_jit_code(&mut self, id: u32, start_pc: u64, name: String) {
+        use turbo_tracer_shared::jitdump::{JitCode, JitDumpWriter};
+        let pid = std::process::id();
+        if self.jit_dump.is_none() {
+            match JitDumpWriter::create(&self.workdir, pid) {
+                Ok(w) => self.jit_dump = Some(w),
+                Err(e) => {
+                    log::warn!(
+                        "jitdump: creating the dump in {} failed: {e}",
+                        self.workdir.display()
+                    );
+                    return;
+                }
+            }
+        }
         let code = JitCode {
             addr: start_pc,
             index: u64::from(id),
-            name: format!("jit_{start_pc:#x}_{id}"),
+            name,
             code: self.bbt_hash_buf.clone(),
         };
-        let pid = std::process::id();
-        match write_jitdump(&self.workdir, &code, pid, pid) {
-            Ok(path) => log::debug!("jitdump: block {id} -> {}", path.display()),
+        let w = self.jit_dump.as_mut().expect("created above");
+        match w.append(&code, pid) {
+            Ok(()) => log::debug!("jitdump: block {id} {} at {start_pc:#x}", code.name),
             Err(e) => log::warn!("jitdump: writing block {id} at {start_pc:#x} failed: {e}"),
+        }
+    }
+
+    /// Copy what the guest JIT published (its perf map and jitdumps) into
+    /// `<workdir>/jit/`, next to the tracer's dump, for `perf`/humans: the
+    /// originals live in `/tmp` or `~/.debug` and outlive nothing.
+    fn keep_guest_jit_files(&mut self) {
+        let Some(n) = self.jit_namer.as_ref() else {
+            return;
+        };
+        let dir = self
+            .workdir
+            .join(turbo_tracer_shared::jitdump::JIT_DUMP_DIR);
+        let srcs: Vec<PathBuf> = std::iter::once(n.perf_map_path())
+            .chain(n.jitdump_paths())
+            .filter(|p| p.is_file())
+            .map(Path::to_path_buf)
+            .collect();
+        for src in srcs {
+            let Some(file) = src.file_name() else {
+                continue;
+            };
+            let dst = dir.join(file);
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&src, &dst)) {
+                log::warn!("jit: copying {} failed: {e}", src.display());
+            } else {
+                println!("JIT names: kept {} as {}", src.display(), dst.display());
+            }
         }
     }
 
@@ -3045,6 +3132,7 @@ impl HasCallbacks for TurboTracePlugin {
     }
 
     fn on_exit(&mut self, _id: PluginId) -> Result<()> {
+        self.keep_guest_jit_files();
         // SAFETY: on_exit is called after all vCPU threads have stopped,
         // so iterating all slots is safe.
         for (vcpu_id, encoder) in unsafe { self.trace_encoders.iter_mut() } {

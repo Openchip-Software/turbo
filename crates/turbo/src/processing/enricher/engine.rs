@@ -287,6 +287,12 @@ pub struct Enricher {
     /// in anonymous memory), loaded on first need and re-read whenever a block
     /// finds no record: the files appear while a live run is in flight.
     jitdumps: Vec<turbo_tracer_shared::jitdump::JitCode>,
+    /// Readers of the tracer's `turbo-jit-*.dump` files, each remembering how
+    /// far it has read: a refresh only parses what was appended since.
+    jit_tails: Vec<turbo_tracer_shared::jitdump::JitDumpTail>,
+    /// Function (name, index) of each shipped-code block, decided once per ID
+    /// from its jitdump record's name; `[jit]` when it has none.
+    jit_funcs: rustc_hash::FxHashMap<u32, (String, usize)>,
 }
 
 /// Function index of the bucket that code decoded from shipped bytes (JIT or
@@ -295,6 +301,35 @@ pub struct Enricher {
 pub(crate) const SHIPPED_CODE_FUNC_INDEX: usize = usize::MAX - 1;
 /// Name of the [`SHIPPED_CODE_FUNC_INDEX`] bucket.
 pub(crate) const SHIPPED_CODE_FUNC_NAME: &str = "[jit]";
+
+/// First function index of named JIT code (see [`jit_func_index`]): far above
+/// any resolver index, far below [`SHIPPED_CODE_FUNC_INDEX`].
+const JIT_FUNC_BASE: usize = usize::MAX / 2;
+
+/// Names of JIT functions, by `index - JIT_FUNC_BASE`. Process-wide so every
+/// hart's enricher gives one name one index, and the reports can map back.
+static JIT_FUNC_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The function index of JIT code named `name` (from the tracer's jitdump:
+/// the guest JIT's own name, or its mapping), allocated on first use.
+pub(crate) fn jit_func_index(name: &str) -> usize {
+    let mut names = JIT_FUNC_NAMES.lock().unwrap();
+    let i = names.iter().position(|n| n == name).unwrap_or_else(|| {
+        names.push(name.to_owned());
+        names.len() - 1
+    });
+    JIT_FUNC_BASE + i
+}
+
+/// The name of a function index that is not the resolver's: `[jit]` or a
+/// named JIT function. `None` for resolver indices.
+pub(crate) fn jit_func_name(index: usize) -> Option<String> {
+    if index == SHIPPED_CODE_FUNC_INDEX {
+        return Some(SHIPPED_CODE_FUNC_NAME.to_owned());
+    }
+    let i = index.checked_sub(JIT_FUNC_BASE)?;
+    JIT_FUNC_NAMES.lock().unwrap().get(i).cloned()
+}
 
 /// Where the instructions being committed are decoded from.
 #[derive(Clone, Copy, Debug)]
@@ -450,6 +485,8 @@ impl Enricher {
             fast_stats: FastPathStats::default(),
             shipped_code: rustc_hash::FxHashMap::default(),
             jitdumps: Vec::new(),
+            jit_tails: Vec::new(),
+            jit_funcs: Default::default(),
         }
     }
 
@@ -964,11 +1001,7 @@ impl Enricher {
         };
         let mut bytes = pick(&self.jitdumps);
         if bytes.is_none() {
-            let (recs, errors) = turbo_tracer_shared::jitdump::read_jitdump_dir(&dir);
-            for e in errors {
-                log::warn!("{e}");
-            }
-            self.jitdumps = recs;
+            self.refresh_jitdumps();
             bytes = pick(&self.jitdumps);
         }
         let Some(bytes) = bytes else {
@@ -982,6 +1015,55 @@ impl Enricher {
         self.shipped_code
             .insert(id, Some(InstructionDecoder::from_exec_bytes(start, &bytes)));
         true
+    }
+
+    /// Read what the tracer appended to its jitdump(s) since the last call,
+    /// picking up dump files that appeared meanwhile.
+    fn refresh_jitdumps(&mut self) {
+        let Some(dir) = self.output_dir.as_deref() else {
+            return;
+        };
+        for path in turbo_tracer_shared::jitdump::turbo_jitdump_files(dir) {
+            if !self.jit_tails.iter().any(|t| t.path() == path) {
+                self.jit_tails
+                    .push(turbo_tracer_shared::jitdump::JitDumpTail::new(path));
+            }
+        }
+        for t in &mut self.jit_tails {
+            match t.poll() {
+                Ok(recs) => self.jitdumps.extend(recs),
+                Err(e) => log::warn!("{e}"),
+            }
+        }
+    }
+
+    /// Function name and index for shipped-code block `id` that no symbol
+    /// covers: the name of its jitdump record (the tracer wrote it, before
+    /// the block reached the trace, for every block from JIT memory), else
+    /// the catch-all `[jit]`. Decided once per ID.
+    fn jit_func(&mut self, id: u32) -> (String, usize) {
+        if let Some(f) = self.jit_funcs.get(&id) {
+            return f.clone();
+        }
+        let find = |recs: &[turbo_tracer_shared::jitdump::JitCode]| {
+            recs.iter()
+                .rev()
+                .find(|r| r.index == u64::from(id))
+                .map(|r| r.name.clone())
+        };
+        let name = find(&self.jitdumps).or_else(|| {
+            self.refresh_jitdumps();
+            find(&self.jitdumps)
+        });
+        let f = match name {
+            Some(n) if !n.is_empty() => {
+                let i = jit_func_index(&n);
+                (n, i)
+            }
+            _ => (SHIPPED_CODE_FUNC_NAME.to_owned(), SHIPPED_CODE_FUNC_INDEX),
+        };
+        self.jit_funcs.insert(id, f.clone());
+        f
     }
 
     /// Commit every instruction of one contiguous PC window, in order.
@@ -1164,6 +1246,22 @@ impl Enricher {
     ) -> Result<()> {
         let pc = window[index];
         let vlen_bytes = ctx.vlen_bytes;
+        // A shipped block's function range is scoped to that block: another
+        // version of the code at the same PCs may belong to another JIT
+        // function, so the range cached from the previous block cannot stand.
+        if index == 0 && matches!(src, CodeSrc::Shipped(_)) {
+            ctx.cached_func_range = None;
+        }
+        // Shipped code's JIT name, looked up before `decoder` borrows `self`.
+        // Only needed when the cached range misses; memoized per block ID.
+        let in_cached_range = ctx
+            .cached_func_range
+            .as_ref()
+            .is_some_and(|(range, _, _)| range.contains(&pc));
+        let jit_fn = match src {
+            CodeSrc::Shipped(id) if !in_cached_range => Some(self.jit_func(id)),
+            _ => None,
+        };
         let decoder = match src {
             CodeSrc::Module(m) => &self.modules.decoder.dec[m],
             CodeSrc::Shipped(id) => self
@@ -1193,25 +1291,34 @@ impl Enricher {
                     // stays unique across every module for
                     // `StatsAccumulator`'s function map.
                     let resolved = match src {
-                        CodeSrc::Module(m) => self.modules.resolver.resolve_in_module(m, pc),
+                        CodeSrc::Module(m) => self
+                            .modules
+                            .resolver
+                            .resolve_in_module(m, pc)
+                            .map(|(n, i, r)| (n.to_owned(), i, r)),
                         // Rewritten code inside a known function keeps that
                         // function's name (the cached range above would give
                         // it anyway); code no symbol covers -- a JIT buffer --
-                        // goes to one `[jit]` bucket, scoped to this block.
-                        CodeSrc::Shipped(_) => self
-                            .modules
-                            .resolver
-                            .module_for(pc)
-                            .and_then(|m| self.modules.resolver.resolve_in_module(m, pc))
-                            .or(Some((
-                                SHIPPED_CODE_FUNC_NAME,
-                                SHIPPED_CODE_FUNC_INDEX,
-                                window[0]..window[window.len() - 1] + 4,
-                            ))),
+                        // takes the name its jitdump record carries (`[jit]`
+                        // without one), scoped to this block.
+                        CodeSrc::Shipped(id) => {
+                            let sym = self
+                                .modules
+                                .resolver
+                                .module_for(pc)
+                                .and_then(|m| self.modules.resolver.resolve_in_module(m, pc))
+                                .map(|(n, i, r)| (n.to_owned(), i, r));
+                            sym.or_else(|| {
+                                let (n, i) = jit_fn.clone().unwrap_or_else(|| {
+                                    unreachable!("block {id}: JIT name looked up on a range miss")
+                                });
+                                Some((n, i, window[0]..window[window.len() - 1] + 4))
+                            })
+                        }
                     };
                     match resolved {
                         Some((name, index, range)) => {
-                            ctx.cached_func_range = Some((range, name.to_owned(), index));
+                            ctx.cached_func_range = Some((range, name, index));
                         }
                         None => {
                             ctx.cached_func_range = None;
@@ -2247,34 +2354,21 @@ mod shipped_code_tests {
         assert_eq!(mix.get("vsetvli"), Some(&3), "{mix:?}");
     }
 
-    /// A block outside the image with no dictionary bytes is decoded from the
-    /// tracer's jitdump file in `<workdir>/jit/`, matched by block ID even
-    /// when another version of the code sits at the same address.
-    #[test]
-    fn code_without_dictionary_bytes_is_read_from_the_jitdump() {
-        use turbo_tracer_shared::jitdump::{write_jitdump, JitCode};
+    /// Run BBT `records` over dictionary `dict` with `dir` as the workdir;
+    /// per function: (name, instructions, instruction mix).
+    fn enrich_in(
+        dir: &std::path::Path,
+        dict: &[u8],
+        records: &[u32],
+    ) -> Vec<(String, u64, BTreeMap<String, u64>)> {
         crate::common::SYSTEM_VLEN.set_bytes(128);
-        let dir = std::env::temp_dir().join(format!("turbo_jitdump_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        for (index, first) in [(0, ADD_T0_T0_A0), (1, SUB_T0_T0_A0)] {
-            let code = JitCode {
-                addr: JIT_PC,
-                index,
-                name: format!("v{index}"),
-                code: words(&[first, ADDI_A0_A0_M1]),
-            };
-            write_jitdump(&dir, &code, 1, 1).unwrap();
-        }
         let bin =
             crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
         let mut enricher = Enricher::new(&ElfMetadata::new(bin))
             .unwrap()
             .with_annotate(true)
-            .with_output_dir(dir.clone());
-        let mut d = Vec::new();
-        encode_block_desc_with_code(&mut d, 0, JIT_PC, &[4, 4], None);
-        encode_block_desc_with_code(&mut d, 1, JIT_PC, &[4, 4], None);
-        let chunk = encode_chunk(&d, &words(&[bbt_block(0), bbt_block(1), bbt_block(1)]));
+            .with_output_dir(dir.to_path_buf());
+        let chunk = encode_chunk(dict, &words(records));
         let mut result = Ok(());
         BbtDecoder::new()
             .decode_chunk(&chunk, |batch| {
@@ -2285,16 +2379,113 @@ mod shipped_code_tests {
             .unwrap();
         result.unwrap();
         enricher.apply_deferred_instruction_mix();
-        let pd = enricher.performance_data();
-        let f = pd
+        let mut out: Vec<_> = enricher
+            .performance_data()
             .functions
             .iter()
-            .find(|f| &*f.name == SHIPPED_CODE_FUNC_NAME)
-            .unwrap();
-        assert_eq!(f.instructions, 6);
-        assert_eq!(f.instruction_mix.get("add"), Some(&1));
-        assert_eq!(f.instruction_mix.get("sub"), Some(&2));
+            .filter(|f| f.instructions > 0)
+            .map(|f| {
+                let mix = f.instruction_mix.iter().map(|(k, v)| (k.to_string(), *v));
+                (f.name.to_string(), f.instructions, mix.collect())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn jit_workdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("turbo_jitdump_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Write `(index, name, code)` records to the tracer's per-process dump.
+    fn write_dump(dir: &std::path::Path, recs: &[(u64, &str, Vec<u8>)]) {
+        use turbo_tracer_shared::jitdump::{JitCode, JitDumpWriter};
+        let mut w = JitDumpWriter::create(dir, 1).unwrap();
+        for (index, name, code) in recs {
+            let rec = JitCode {
+                addr: JIT_PC,
+                index: *index,
+                name: (*name).into(),
+                code: code.clone(),
+            };
+            w.append(&rec, 1).unwrap();
+        }
+    }
+
+    /// A block outside the image with no dictionary bytes is decoded from the
+    /// tracer's jitdump in `<workdir>/jit/`, matched by block ID even when
+    /// another version of the code sits at the same address -- and is named
+    /// by its record.
+    #[test]
+    fn code_without_dictionary_bytes_is_read_from_the_jitdump() {
+        let dir = jit_workdir("bytes");
+        write_dump(
+            &dir,
+            &[
+                (0, "v0", words(&[ADD_T0_T0_A0, ADDI_A0_A0_M1])),
+                (1, "v1", words(&[SUB_T0_T0_A0, ADDI_A0_A0_M1])),
+            ],
+        );
+        let mut d = Vec::new();
+        encode_block_desc_with_code(&mut d, 0, JIT_PC, &[4, 4], None);
+        encode_block_desc_with_code(&mut d, 1, JIT_PC, &[4, 4], None);
+        let got = enrich_in(&dir, &d, &[bbt_block(0), bbt_block(1), bbt_block(1)]);
+        let mix = |pairs: &[(&str, u64)]| -> BTreeMap<String, u64> {
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        assert_eq!(
+            got,
+            vec![
+                ("v0".into(), 2, mix(&[("add", 1), ("addi", 1)])),
+                ("v1".into(), 4, mix(&[("addi", 2), ("sub", 2)])),
+            ]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Blocks carrying their own bytes still take their names from the
+    /// jitdump: blocks of one JIT kernel aggregate under its name, and a block
+    /// the dump has no record for stays in the `[jit]` bucket.
+    #[test]
+    fn jit_blocks_are_named_by_their_jitdump_records() {
+        let dir = jit_workdir("names");
+        let (v0, v1) = (
+            words(&[ADD_T0_T0_A0, ADDI_A0_A0_M1]),
+            words(&[SUB_T0_T0_A0, ADDI_A0_A0_M1]),
+        );
+        write_dump(
+            &dir,
+            &[
+                (0, "jit:brgemm<f32>", v0.clone()),
+                (1, "jit:brgemm<f32>", v1.clone()),
+            ],
+        );
+        let mut d = Vec::new();
+        encode_block_desc_with_code(&mut d, 0, JIT_PC, &[4, 4], Some(&v0));
+        encode_block_desc_with_code(&mut d, 1, JIT_PC, &[4, 4], Some(&v1));
+        encode_block_desc_with_code(&mut d, 2, JIT_PC, &[4, 4], Some(&v1));
+        let got = enrich_in(&dir, &d, &[bbt_block(0), bbt_block(1), bbt_block(2)]);
+        let names: Vec<(&str, u64)> = got.iter().map(|(n, i, _)| (n.as_str(), *i)).collect();
+        assert_eq!(names, vec![("[jit]", 2), ("jit:brgemm<f32>", 4)]);
+        assert_eq!(got[1].2.get("add"), Some(&1));
+        assert_eq!(got[1].2.get("sub"), Some(&1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Function indices of JIT names are stable per name and map back.
+    #[test]
+    fn jit_function_indices_round_trip() {
+        let a = jit_func_index("jit:test_round_trip_a");
+        assert_eq!(jit_func_index("jit:test_round_trip_a"), a);
+        assert_ne!(jit_func_index("jit:test_round_trip_b"), a);
+        assert_eq!(jit_func_name(a).as_deref(), Some("jit:test_round_trip_a"));
+        assert_eq!(
+            jit_func_name(SHIPPED_CODE_FUNC_INDEX).as_deref(),
+            Some(SHIPPED_CODE_FUNC_NAME)
+        );
+        assert_eq!(jit_func_name(5), None);
     }
 
     /// No dictionary bytes and no jitdump either: still an error, since

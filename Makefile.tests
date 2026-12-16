@@ -1,5 +1,5 @@
 .PHONY: all test-bins rust-bins clean help
-.PHONY: asm-validation backward-branch-test basic-branch-asm simple-loop linker-flavours thread-roi syscall-race
+.PHONY: asm-validation backward-branch-test basic-branch-asm simple-loop linker-flavours thread-roi syscall-race jit-concepts
 
 # Default target - build all test binaries
 all: test-bins rust-bins
@@ -17,11 +17,15 @@ help:
 	@echo "  clean                - Clean build artifacts"
 
 # Build all test binaries
-test-bins: asm-validation basic-branch-asm intensity-test simple-loop roi-validation linker-flavours thread-roi syscall-race
+test-bins: asm-validation basic-branch-asm intensity-test simple-loop roi-validation linker-flavours thread-roi syscall-race jit-concepts
 
 syscall-race:
 	@echo "Building syscall_race..."
 	$(MAKE) -C test_bins/syscall_race
+
+jit-concepts:
+	@echo "Building jit_concepts..."
+	$(MAKE) -C test_bins/jit_concepts
 
 asm-validation:
 	@echo "Building asm validation tests..."
@@ -68,4 +72,5 @@ clean:
 	cd test_bins/asm_validation && $(MAKE) clean || true
 	cd test_bins/linker_flavours && $(MAKE) clean || true
 	cd test_bins/syscall_race && $(MAKE) clean || true
+	cd test_bins/jit_concepts && $(MAKE) clean || true
 	cd test_bins/thread_roi && $(MAKE) clean || true
