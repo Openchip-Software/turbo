@@ -56,6 +56,7 @@ mod cache_sim;
 mod cli;
 mod config_cmd;
 mod intensity;
+mod jit;
 mod ld_library_path;
 mod live_memory_map;
 mod mask_lanes;

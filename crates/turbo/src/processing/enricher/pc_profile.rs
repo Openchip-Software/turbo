@@ -290,21 +290,38 @@ fn pack_bytes(ins_bytes: &[u8]) -> u32 {
 /// keeps it clear of every real PC, so the ordinary per-PC lookups never hit it;
 /// it is a function of `(pc, bytes)` alone, so every hart and the per-hart merge
 /// agree on it.
-fn version_key(pc: u64, bytes: u32) -> u64 {
+///
+/// The function is part of the key too: one instruction at one PC can belong
+/// to two JIT functions (a buffer reused for another kernel), and each must
+/// keep its own record for its instruction mix.
+fn version_key(pc: u64, bytes: u32, func_index: Option<usize>) -> u64 {
+    let func = func_index.map_or(u64::MAX, |f| f as u64);
     let h = turbo_tracer_shared::fnv1a_hash_64(
-        &[pc.to_le_bytes().as_slice(), &bytes.to_le_bytes()].concat(),
+        &[
+            pc.to_le_bytes().as_slice(),
+            &bytes.to_le_bytes(),
+            &func.to_le_bytes(),
+        ]
+        .concat(),
     );
     (1 << 63) | (h >> 1)
 }
 
+/// Whether a record (`bytes`, `func`) at a PC cannot share the record holding
+/// (`e_bytes`, `e_func`) there: another instruction, or another known function.
+fn is_other_version(e_bytes: u32, e_func: Option<usize>, bytes: u32, func: Option<usize>) -> bool {
+    e_bytes != bytes || (e_func.is_some() && func.is_some() && e_func != func)
+}
+
 impl PcProfile {
     /// The key `ins_bytes` at `pc` is recorded under: the PC, unless the record
-    /// there holds a different instruction.
+    /// there holds a different instruction or belongs to another function.
     #[inline]
-    fn key_for(&self, pc: u64, ins_bytes: &[u8]) -> u64 {
+    fn key_for(&self, pc: u64, ins_bytes: &[u8], func_index: Option<usize>) -> u64 {
+        let bytes = pack_bytes(ins_bytes);
         match self.records.get(&pc) {
-            Some(rec) if rec.bytes != pack_bytes(ins_bytes) => {
-                version_key(pc, pack_bytes(ins_bytes))
+            Some(rec) if is_other_version(rec.bytes, rec.func_index, bytes, func_index) => {
+                version_key(pc, bytes, func_index)
             }
             _ => pc,
         }
@@ -416,7 +433,7 @@ impl PcProfile {
         let elems = delta.elems;
         let current_sew = delta.sew;
 
-        let key = self.key_for(pc, ins_bytes);
+        let key = self.key_for(pc, ins_bytes, func_index);
         let rec = self
             .records
             .entry(key)
@@ -481,7 +498,7 @@ impl PcProfile {
         let elems = delta.elems;
         let current_sew = delta.sew;
 
-        let key = self.key_for(pc, ins_bytes);
+        let key = self.key_for(pc, ins_bytes, func_index);
         let rec = self
             .records
             .entry(key)
@@ -505,7 +522,9 @@ impl PcProfile {
     pub fn merge_from(&mut self, other: &PcProfile) {
         for o in other.records.values() {
             let key = match self.records.get(&o.pc) {
-                Some(e) if e.bytes != o.bytes => version_key(o.pc, o.bytes),
+                Some(e) if is_other_version(e.bytes, e.func_index, o.bytes, o.func_index) => {
+                    version_key(o.pc, o.bytes, o.func_index)
+                }
                 _ => o.pc,
             };
             match self.records.get_mut(&key) {

@@ -131,8 +131,8 @@ pub fn rank(resolver: &MultiResolver, profile: &PcProfile) -> Vec<Section> {
     for (fkey, recs) in by_func {
         let name = if fkey == usize::MAX {
             "(unknown)".to_string()
-        } else if fkey == super::engine::SHIPPED_CODE_FUNC_INDEX {
-            super::engine::SHIPPED_CODE_FUNC_NAME.to_string()
+        } else if let Some(name) = super::engine::jit_func_name(fkey) {
+            name
         } else {
             resolver
                 .from_index(fkey)
