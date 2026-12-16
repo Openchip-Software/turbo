@@ -2120,7 +2120,7 @@ mod roi_execution_memory_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::processing::{BbtDecoder, TraceBatch};
+    use crate::processing::{DataProcessor, TraceBatch, TraceFormat};
     use turbo_tracer_shared::bbt::{
         bbt_block, bbt_mask, bbt_vl, desc_size_byte, encode_block_desc, encode_chunk,
     };
@@ -2130,14 +2130,15 @@ mod tests {
     /// every function that counted vector elements.
     fn enrich_carry_merge_chunk(dict: &[u8], records: &[u32]) -> Result<Vec<(String, u64, u64)>> {
         crate::common::SYSTEM_VLEN.set_bytes(128);
-        let bin =
-            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
-        let mut enricher = Enricher::new(&ElfMetadata::new(bin))?;
+        let meta = ElfMetadata::new(
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv"),
+        );
+        let mut enricher = Enricher::new(&meta)?;
         let recs: Vec<u8> = records.iter().flat_map(|w| w.to_le_bytes()).collect();
         let chunk = encode_chunk(dict, &recs);
         let mut result = Ok(());
-        BbtDecoder::new()
-            .decode_chunk(&chunk, |batch| {
+        DataProcessor::new(&meta, TraceFormat::Bbt)?
+            .process_trace_channel(&chunk, |batch| {
                 if let TraceBatch::Blocks(blocks) = batch {
                     result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
                 }
@@ -2237,7 +2238,7 @@ mod tests {
 #[cfg(test)]
 mod shipped_code_tests {
     use super::*;
-    use crate::processing::data_processor::{BbtDecoder, TraceBatch};
+    use crate::processing::data_processor::{DataProcessor, TraceBatch, TraceFormat};
     use turbo_tracer_shared::bbt::{bbt_block, bbt_vl, encode_block_desc_with_code, encode_chunk};
 
     /// An anonymous-`mmap` address, far from the test binary's text.
@@ -2258,15 +2259,15 @@ mod shipped_code_tests {
     /// `(name, instructions, instruction_mix)` per function, sorted by name.
     fn enrich(dict: &[u8], records: &[u32]) -> Vec<(String, u64, BTreeMap<String, u64>)> {
         crate::common::SYSTEM_VLEN.set_bytes(128);
-        let bin =
-            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
-        let mut enricher = Enricher::new(&ElfMetadata::new(bin))
-            .unwrap()
-            .with_annotate(true);
+        let meta = ElfMetadata::new(
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv"),
+        );
+        let mut enricher = Enricher::new(&meta).unwrap().with_annotate(true);
         let chunk = encode_chunk(dict, &words(records));
         let mut result = Ok(());
-        BbtDecoder::new()
-            .decode_chunk(&chunk, |batch| {
+        DataProcessor::new(&meta, TraceFormat::Bbt)
+            .unwrap()
+            .process_trace_channel(&chunk, |batch| {
                 if let TraceBatch::Blocks(blocks) = batch {
                     result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
                 }
@@ -2362,16 +2363,18 @@ mod shipped_code_tests {
         records: &[u32],
     ) -> Vec<(String, u64, BTreeMap<String, u64>)> {
         crate::common::SYSTEM_VLEN.set_bytes(128);
-        let bin =
-            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
-        let mut enricher = Enricher::new(&ElfMetadata::new(bin))
+        let meta = ElfMetadata::new(
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv"),
+        );
+        let mut enricher = Enricher::new(&meta)
             .unwrap()
             .with_annotate(true)
             .with_output_dir(dir.to_path_buf());
         let chunk = encode_chunk(dict, &words(records));
         let mut result = Ok(());
-        BbtDecoder::new()
-            .decode_chunk(&chunk, |batch| {
+        DataProcessor::new(&meta, TraceFormat::Bbt)
+            .unwrap()
+            .process_trace_channel(&chunk, |batch| {
                 if let TraceBatch::Blocks(blocks) = batch {
                     result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
                 }
@@ -2493,15 +2496,17 @@ mod shipped_code_tests {
     #[test]
     fn code_found_nowhere_is_still_refused() {
         crate::common::SYSTEM_VLEN.set_bytes(128);
-        let bin =
-            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
-        let mut enricher = Enricher::new(&ElfMetadata::new(bin)).unwrap();
+        let meta = ElfMetadata::new(
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv"),
+        );
+        let mut enricher = Enricher::new(&meta).unwrap();
         let mut d = Vec::new();
         encode_block_desc_with_code(&mut d, 0, JIT_PC, &[4], None);
         let chunk = encode_chunk(&d, &words(&[bbt_block(0)]));
         let mut result = Ok(());
-        BbtDecoder::new()
-            .decode_chunk(&chunk, |batch| {
+        DataProcessor::new(&meta, TraceFormat::Bbt)
+            .unwrap()
+            .process_trace_channel(&chunk, |batch| {
                 if let TraceBatch::Blocks(blocks) = batch {
                     result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
                 }

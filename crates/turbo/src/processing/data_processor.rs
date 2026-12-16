@@ -915,7 +915,7 @@ mod bbt_tests {
         let mut blocks = BbtBatch::new(&dict, &recs);
         let b0 = blocks.next().unwrap().unwrap();
         assert_eq!(b0.vl, Some(8), "the vl must survive the interleaved region");
-        let counts: Vec<u64> = b0.masks.clone().collect();
+        let counts: Vec<u64> = b0.masks.collect();
         let groups: Vec<Vec<u64>> = b0.mem.map(|g| g.values().collect()).collect();
         assert_eq!(counts, vec![3, 1, 0, 7], "counts in program order");
         assert_eq!(
@@ -927,8 +927,8 @@ mod bbt_tests {
         // A block with no records in front of it has neither kind -- and must
         // not read its successor's region.
         let b1 = blocks.next().unwrap().unwrap();
-        assert_eq!(b1.masks.clone().count(), 0);
-        assert_eq!(b1.mem.clone().count(), 0);
+        assert_eq!(b1.masks.count(), 0);
+        assert_eq!(b1.mem.count(), 0);
         assert!(blocks.next().is_none());
     }
 
@@ -981,11 +981,11 @@ mod bbt_tests {
 
         let block = BbtBatch::new(&dict, &recs).next().unwrap().unwrap();
         // Masks drained first.
-        let a: Vec<u64> = block.masks.clone().collect();
-        assert_eq!(block.mem.clone().count(), 1, "groups unaffected");
+        let a: Vec<u64> = block.masks.collect();
+        assert_eq!(block.mem.count(), 1, "groups unaffected");
         // Groups drained first.
         let b: Vec<Vec<u64>> = block.mem.map(|g| g.values().collect()).collect();
-        assert_eq!(block.masks.clone().count(), 2, "counts unaffected");
+        assert_eq!(block.masks.count(), 2, "counts unaffected");
         assert_eq!(a, vec![2, 5]);
         assert_eq!(b, vec![vec![0x1_0000]]);
         // Re-walking from a fresh clone yields the same stream again.
