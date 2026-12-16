@@ -12,6 +12,7 @@
 //! and only then is [`SyscallWatch::state`] taken to record what it found.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -64,10 +65,19 @@ impl SyscallWatch {
         if WATCH.set(watch).is_err() {
             return;
         }
-        // SAFETY: plain registration of `extern "C"` functions with QEMU.
+        // SAFETY: plain registration of `extern "C"` functions with QEMU. The
+        // callbacks find their state in `WATCH`, so they take no userdata.
         unsafe {
-            qemu_plugin::sys::qemu_plugin_register_vcpu_syscall_cb(id, Some(on_syscall));
-            qemu_plugin::sys::qemu_plugin_register_vcpu_syscall_ret_cb(id, Some(on_syscall_ret));
+            qemu_plugin::sys::qemu_plugin_register_vcpu_syscall_cb(
+                id,
+                Some(on_syscall),
+                std::ptr::null_mut(),
+            );
+            qemu_plugin::sys::qemu_plugin_register_vcpu_syscall_ret_cb(
+                id,
+                Some(on_syscall_ret),
+                std::ptr::null_mut(),
+            );
         }
     }
 
@@ -124,7 +134,6 @@ impl SyscallWatch {
 
 /// Syscall entry: stash what the outcome will need.
 extern "C" fn on_syscall(
-    _id: PluginId,
     vcpu: VCPUIndex,
     num: i64,
     a1: u64,
@@ -135,6 +144,7 @@ extern "C" fn on_syscall(
     a6: u64,
     _a7: u64,
     _a8: u64,
+    _userdata: *mut c_void,
 ) {
     let Some(watch) = WATCH.get() else { return };
     match num {
@@ -164,7 +174,7 @@ extern "C" fn on_syscall(
 /// Syscall return: map fds to paths on `openat`, and record a shared object's
 /// load base when its file-offset-0 segment is `mmap`ed (validated by ELF
 /// magic).
-extern "C" fn on_syscall_ret(_id: PluginId, vcpu: VCPUIndex, num: i64, ret: i64) {
+extern "C" fn on_syscall_ret(vcpu: VCPUIndex, num: i64, ret: i64, _userdata: *mut c_void) {
     let Some(watch) = WATCH.get() else { return };
     match num {
         SYS_OPENAT => {

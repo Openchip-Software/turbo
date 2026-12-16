@@ -18,8 +18,8 @@ use crate::config::{user_config_dir, ConfigFile, CpuConfig, EnvConfig};
 use crate::source::{resolve_qemu_binary, QemuRunner, VLEN_BITS_MAX, VLEN_BITS_MIN};
 
 /// The QEMU release series turbo-tracer is built and tested against. It is the
-/// last series with plugin API v6; 11.1 requires v7 and refuses a v6 plugin.
-const TESTED_QEMU_SERIES: (u32, u32) = (11, 0);
+/// first series with plugin API v7; 11.0 and earlier refuse a v7 plugin.
+const TESTED_QEMU_SERIES: (u32, u32) = (11, 1);
 
 /// The `cpu_config.json` a package installs, so `init` and a packaged install
 /// model the same CPU.
@@ -97,7 +97,7 @@ fn detect_env_config() -> (EnvConfig, Vec<String>) {
         Ok(found) => found,
         Err(_) => {
             notes.push(format!(
-                "{} is not on PATH; set qemu_bin to the QEMU 11.0.x you built",
+                "{} is not on PATH; set qemu_bin to the QEMU 11.1.x you built",
                 qemu.display()
             ));
             qemu
@@ -340,8 +340,8 @@ fn check_qemu(report: &mut Report, runner: &QemuRunner) -> Option<bool> {
             Status::Warn,
             "QEMU version",
             format!(
-                "{major}.{minor}.{patch}; turbo-tracer is built for plugin API v6 and tested \
-                 with QEMU {}.{}.x (11.1 and later refuse v6 plugins)",
+                "{major}.{minor}.{patch}; turbo-tracer is built for plugin API v7 and tested \
+                 with QEMU {}.{}.x (11.0 and earlier refuse v7 plugins)",
                 TESTED_QEMU_SERIES.0, TESTED_QEMU_SERIES.1
             ),
         ),
@@ -729,7 +729,7 @@ mod tests {
             eprintln!("SKIP: {} not built", plugin.display());
             return;
         }
-        assert_eq!(plugin_api_version(&plugin).unwrap(), 6);
+        assert_eq!(plugin_api_version(&plugin).unwrap(), 7);
     }
 
     #[test]

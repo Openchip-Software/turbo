@@ -62,7 +62,7 @@ pub type Result<T> = std::result::Result<T, QemuError>;
 fn qemu_not_found_message(qemu: &Path) -> String {
     if is_bare_command_name(qemu) {
         format!(
-            "QEMU binary `{}` was not found on PATH. Install QEMU 11.0.x built with \
+            "QEMU binary `{}` was not found on PATH. Install QEMU 11.1.x built with \
              --enable-plugins, or set `qemu_bin` in environment_config.json to its \
              full path: `turbo config init` writes that file, and `turbo config check` \
              verifies it.",
