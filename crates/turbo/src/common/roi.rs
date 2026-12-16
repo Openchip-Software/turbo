@@ -924,11 +924,13 @@ mod instruction_mix_tests {
 
         // A minimal vector-op delta: the flags carry IC_VECTOR, and elems/vl
         // are what the enricher would have resolved for one execution.
-        let mut d = InsnDelta::default();
-        d.flags = crate::common::IC_VECTOR;
-        d.vl = 4;
-        d.elems = 4;
-        d.inactive = 2;
+        let d = InsnDelta {
+            flags: crate::common::IC_VECTOR,
+            vl: 4,
+            elems: 4,
+            inactive: 2,
+            ..Default::default()
+        };
 
         let mut roi = RoiInfo::new("t".to_string());
         // count_instruction is the enricher's only path for a per-instruction
