@@ -80,6 +80,8 @@ fn now_ns() -> u64 {
 
 /// The 40-byte jitdump file header.
 pub fn encode_header(pid: u32, timestamp: u64) -> Vec<u8> {
+    // Constant 40-byte header size.
+    // nosemgrep: tmp.global-rules.rules.dos-unbounded-memory-allocation
     let mut out = Vec::with_capacity(FILE_HEADER_BYTES as usize);
     out.extend_from_slice(&JITDUMP_MAGIC.to_le_bytes());
     out.extend_from_slice(&JITDUMP_VERSION.to_le_bytes());
@@ -96,6 +98,8 @@ pub fn encode_header(pid: u32, timestamp: u64) -> Vec<u8> {
 pub fn encode_code_load(code: &JitCode, pid: u32, tid: u32, timestamp: u64) -> Vec<u8> {
     let name_len = code.name.len() as u32 + 1;
     let rec_size = RECORD_HEADER_BYTES + CODE_LOAD_FIXED_BYTES + name_len + code.code.len() as u32;
+    // Encoder: sizes come from our own in-memory block.
+    // nosemgrep: tmp.global-rules.rules.dos-unbounded-memory-allocation
     let mut out = Vec::with_capacity(rec_size as usize);
     out.extend_from_slice(&JIT_CODE_LOAD.to_le_bytes());
     out.extend_from_slice(&rec_size.to_le_bytes());
@@ -214,6 +218,8 @@ impl JitDumpWriter {
         use std::io::Write;
         let dir = workdir.join(JIT_DUMP_DIR);
         std::fs::create_dir_all(&dir)?;
+        // File name is built from our own pid, not external input.
+        // nosemgrep: tmp.global-rules.rules.input-validation-path-traversal-2
         let path = dir.join(turbo_jitdump_file_name(pid));
         let mut file = std::fs::File::create(&path)?;
         file.write_all(&encode_header(pid, now_ns()))?;

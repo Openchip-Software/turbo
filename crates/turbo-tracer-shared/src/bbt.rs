@@ -517,6 +517,8 @@ pub fn decode_block_descs(mut bytes: &[u8]) -> Result<Vec<BlockDesc>, String> {
             ));
         }
         let raw = &bytes[14..14 + n];
+        // n <= 0x7fff (u16 minus flag) and bytes.len() >= 14 + n was checked above.
+        // nosemgrep: tmp.global-rules.rules.dos-unbounded-memory-allocation
         let mut insn_sizes = Vec::with_capacity(n);
         let mut mask_slots = Vec::new();
         for (i, &byte) in raw.iter().enumerate() {

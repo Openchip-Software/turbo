@@ -2397,7 +2397,14 @@ mod shipped_code_tests {
     }
 
     fn jit_workdir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("turbo_jitdump_{tag}_{}", std::process::id()));
+        // `tag` names the test, not a path: keep it from escaping the temp dir.
+        let safe: String = tag
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        // Test-only; `safe` is reduced to [A-Za-z0-9_] above.
+        // nosemgrep: tmp.global-rules.rules.input-validation-path-traversal-2
+        let dir = std::env::temp_dir().join(format!("turbo_jitdump_{safe}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
