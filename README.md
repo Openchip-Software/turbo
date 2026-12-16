@@ -26,10 +26,10 @@ sudo apt-get install -y --no-install-recommends \
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 
-# 3. QEMU 11.0.0 with plugin support. No distribution packages it, and
+# 3. QEMU 11.1.2 with plugin support. No distribution packages it, and
 #    11.1 or later will not load the tracer plugin as the API/ABI changed
-curl -fsSL https://download.qemu.org/qemu-11.0.0.tar.xz | tar -xJ
-cd qemu-11.0.0
+curl -fsSL https://download.qemu.org/qemu-11.1.2.tar.xz | tar -xJ
+cd qemu-11.1.2
 ./configure --target-list=riscv64-linux-user --enable-plugins \
     --without-default-features --disable-system --disable-tools --disable-docs
 ninja -C build qemu-riscv64
@@ -62,7 +62,7 @@ cargo build --release
 | `protoc` (`protobuf-compiler`) | any recent | Compiles the Perfetto protobufs at build time | `protoc --version` |
 | `lld` | any recent | `.cargo/config.toml` links with `-fuse-ld=lld` | `ld.lld --version` |
 | C toolchain, `git`, `curl`, `patch` | — | Building native dependencies, and `third-party/initialize_dependency.sh` | `cc --version` |
-| QEMU user-mode `qemu-riscv64`, built with `--enable-plugins` | **11.0.x exactly** | Runs the guest and loads the tracer plugin. The plugin uses QEMU plugin API v6; QEMU 11.1 and later only accept v7. | `qemu-riscv64 --version` |
+| QEMU user-mode `qemu-riscv64`, built with `--enable-plugins` | **11.1.x** | Runs the guest and loads the tracer plugin. The plugin uses QEMU plugin API v7; QEMU 11.1 and earlier only accept v6 or older. | `qemu-riscv64 --version` |
 | riscv64 glibc sysroot (`libc6-riscv64-cross`) | — | Dynamically linked guests need its dynamic linker; statically linked ones do not | `ls /usr/riscv64-linux-gnu/lib/ld-linux-riscv64-lp64d.so.1` |
 | x86-64 host with AVX2 | x86-64-v3 | `.cargo/config.toml` builds with `-Ctarget-cpu=x86-64-v3` | `grep -m1 -o avx2 /proc/cpuinfo` |
 
@@ -70,13 +70,13 @@ Once TURBO is built, `turbo config check` checks all the runtime requirements
 in one go: QEMU is found and launches, its version, plugin support, the tracer
 plugin, and the sysroot. It then does a real traced test run.
 
-### Building QEMU 11.0.0
+### Building QEMU 11.1.2
 
-QEMU 11.0 is built from the release tarball. Only the riscv64 user-mode emulator is needed:
+QEMU 11.1 is built from the release tarball. Only the riscv64 user-mode emulator is needed:
 
 ```bash
-curl -fsSL https://download.qemu.org/qemu-11.0.0.tar.xz | tar -xJ
-cd qemu-11.0.0
+curl -fsSL https://download.qemu.org/qemu-11.1.2.tar.xz | tar -xJ
+cd qemu-11.1.2
 ./configure --target-list=riscv64-linux-user --enable-plugins \
     --without-default-features --disable-system --disable-tools --disable-docs
 ninja -C build qemu-riscv64
@@ -144,7 +144,7 @@ There is no install step for a source build. `/usr/share/turbo/` is where the
 distributed packages put their files, so nothing is there in a checkout. Pick
 one of:
 
-1. **Nothing.** If `qemu-riscv64` 11.0.x is on your `PATH` and you built with
+1. **Nothing.** If `qemu-riscv64` 11.1.x is on your `PATH` and you built with
    `cargo build --release`, the built-in defaults already point at the right
    QEMU and at `target/release/libturbo_tracer.so`.
 2. **`turbo config init`** writes both files to `~/.config/openchip/`. The
@@ -164,12 +164,12 @@ packaged install, so do not copy them into a source build as they are.
 
 ### `environment_config.json`
 
-Example for a source build with QEMU built in `~/qemu-11.0.0` and TURBO cloned
+Example for a source build with QEMU built in `~/qemu-11.1.2` and TURBO cloned
 to `~/turbo`. JSON has no `~`, so paths must be spelled out in full:
 
 ```json
 {
-  "qemu_bin": "/home/me/qemu-11.0.0/build/qemu-riscv64",
+  "qemu_bin": "/home/me/qemu-11.1.2/build/qemu-riscv64",
   "turbo_tracer_plugin": "/home/me/turbo/target/release/libturbo_tracer.so",
   "loader_path": "/usr/riscv64-linux-gnu/"
 }
@@ -179,7 +179,7 @@ Every field is optional. Unknown fields are ignored.
 
 | Field | Meaning | Default when omitted |
 | --- | --- | --- |
-| `qemu_bin` | The QEMU 11.0.x `qemu-riscv64` to run. A bare name is looked up on `PATH`; anything with a `/` in it is a path. | `qemu-riscv64`, from `PATH` |
+| `qemu_bin` | The QEMU 11.1.x `qemu-riscv64` to run. A bare name is looked up on `PATH`; anything with a `/` in it is a path. | `qemu-riscv64`, from `PATH` |
 | `turbo_tracer_plugin` | The tracer plugin QEMU loads (`libturbo_tracer.so`) | `target/release/libturbo_tracer.so` in the checkout `turbo` was built from |
 | `loader_path` | Guest sysroot, passed to QEMU as `-L`, in which dynamically linked guests find their dynamic linker and libraries | `/usr/riscv64-linux-gnu/` |
 | `default_cpu_config` | The `cpu_config.json` to use when `--cpu-config` is not given, e.g. one file per modelled core | `cpu_config.json` from the default location |
@@ -197,7 +197,7 @@ directory you run `turbo` from, not against the config file.
 
 | Field | Meaning | Default when omitted |
 | --- | --- | --- |
-| `vlen` | Vector register length in bits: a power of two, from 128 up to the most your QEMU supports. QEMU 11.0.0 as built above stops at **1024**; the RVV format itself allows up to 65536. `--vlen` overrides it. | 1024 |
+| `vlen` | Vector register length in bits: a power of two, from 128 up to the most your QEMU supports. QEMU 11.1.2 as built above stops at **1024**; the RVV format itself allows up to 65536. `--vlen` overrides it. | 1024 |
 
 `turbo config check` asks QEMU which VLENs it accepts and fails if `vlen` is
 outside that range, e.g. `QEMU VLEN support: 128 to 1024 bits (configured: 1024)`.
@@ -231,7 +231,7 @@ Useful flags on `run` / `process`:
 | `--no-server` | Finish without starting the web UI (see [Scripting](#scripting)) |
 | `--vcpu <N>` | Restrict processing to specific harts |
 | `--decode-threads <N>` | Cap decode/enrich workers (1..=8) |
-| `--vlen <bits>` | Vector register length to emulate, overriding `cpu_config.json` (at most 1024 on QEMU 11.0.0) |
+| `--vlen <bits>` | Vector register length to emulate, overriding `cpu_config.json` (at most 1024 on QEMU 11.1.2) |
 
 A recording can be re-processed as often as you like — with different ROI
 or annotation settings — without re-running the guest. VLEN is the

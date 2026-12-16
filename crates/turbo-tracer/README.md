@@ -187,9 +187,9 @@ cargo build --release -p turbo-tracer     # -> target/release/libturbo_tracer.so
 ```
 
 Note that the tests load the **release** `.so`, so a plugin change needs a
-release rebuild before testing. The `plugin-api-v2` … `plugin-api-v6` cargo
-features select which QEMU plugin API the crate is compiled against
-(`plugin-api-v6` by default); it must match the QEMU binary you load it into, or
+release rebuild before testing. The `plugin-api-v7` cargo
+feature (the default) compiles the crate against QEMU plugin API v7, as
+QEMU 11.1 requires; it must match the QEMU binary you load it into, or
 API-dependent features such as `vl` capture will silently fail to initialise.
 The crate has `test = false` / `doctest = false` — it is a C dynamic library for
 QEMU, not a Rust binary, so building tests for it just fails on missing symbols.

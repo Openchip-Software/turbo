@@ -20,7 +20,7 @@ test = false
 doctest = false
 
 [dependencies]
-qemu-plugin = { git = "https://github.com/qemu-rs/qemu-rs.git", package = "qemu-plugin", default-features = false, rev = "4854135b" }
+qemu-plugin = { git = "https://github.com/qemu-rs/qemu-rs.git", package = "qemu-plugin", default-features = false, rev = "a06cd01" }
 turbo-tracer-shared = { path = "../turbo-tracer-shared" }
 
 log.workspace = true
@@ -29,5 +29,5 @@ postcard.workspace = true
 serde.workspace = true
 
 [features]
-default = ["plugin-api-v6"]
-plugin-api-v6 = ["qemu-plugin/plugin-api-v6"]
+default = ["plugin-api-v7"]
+plugin-api-v7 = ["qemu-plugin/plugin-api-v7"]
