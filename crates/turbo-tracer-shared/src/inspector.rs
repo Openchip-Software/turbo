@@ -426,16 +426,14 @@ pub fn inspect_trace_file_with_progress(
                 r.dict_bytes += dict.len() as u64;
 
                 let mut rest = dict;
-                while rest.len() >= 14 {
-                    let id = u32::from_le_bytes(rest[0..4].try_into().unwrap());
-                    let n = usize::from(u16::from_le_bytes(rest[12..14].try_into().unwrap()));
-                    if rest.len() < 14 + n {
+                while !rest.is_empty() {
+                    let Some((id, n, len)) = crate::bbt::desc_entry_frame(rest) else {
                         return Err(format!(
-                            "{}: batch {}: truncated descriptor for id {id}",
+                            "{}: batch {}: truncated dictionary descriptor",
                             path.display(),
                             r.batches
                         ));
-                    }
+                    };
                     r.dict_entries += 1;
                     r.dict_insns += n as u64;
                     // Re-inserting would reset an existing block's exec count,
@@ -444,9 +442,9 @@ pub fn inspect_trace_file_with_progress(
                         e.insert((n as u32, 0));
                     } else {
                         r.dict_redundant_entries += 1;
-                        r.dict_redundant_bytes += (14 + n) as u64;
+                        r.dict_redundant_bytes += len as u64;
                     }
-                    rest = &rest[14 + n..];
+                    rest = &rest[len..];
                 }
 
                 for w in records.as_chunks::<4>().0 {

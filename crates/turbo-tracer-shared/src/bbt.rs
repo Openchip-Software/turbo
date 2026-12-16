@@ -98,11 +98,36 @@
 /// The digit is the format revision. `BBT2` added the [`BBT_DESC_MASK_SLOT`]
 /// flag to dictionary entries; a `BBT1` chunk is refused with a "re-record"
 /// message rather than decoded under rules it was not written for.
-pub const BBT_CHUNK_MAGIC: [u8; 4] = *b"BBT2";
+/// `BBT3` added optional raw instruction bytes to dictionary entries
+/// ([`BBT_DESC_HAS_CODE`]); a `BBT2` chunk is a valid `BBT3` chunk without them,
+/// so both are read.
+pub const BBT_CHUNK_MAGIC: [u8; 4] = *b"BBT3";
+
+/// Older chunk magic still accepted by [`parse_chunk`]: its entries never set
+/// [`BBT_DESC_HAS_CODE`], so they decode unchanged.
+pub const BBT_CHUNK_MAGIC_COMPAT: [u8; 4] = *b"BBT2";
 
 /// Format revision carried by [`BBT_CHUNK_MAGIC`], also stamped into
 /// `turbo_metadata.json` as `bbt_format` by the producer.
-pub const BBT_FORMAT_VERSION: u32 = 2;
+pub const BBT_FORMAT_VERSION: u32 = 3;
+
+/// Whether a consumer of format [`BBT_FORMAT_VERSION`] can read a trace stamped
+/// `version`.
+pub const fn bbt_format_readable(version: u32) -> bool {
+    version == 2 || version == 3
+}
+
+/// Flag bit in a dictionary entry's `n_insns` field: the entry carries the
+/// block's raw instruction bytes after its size bytes (as many as the sizes
+/// sum to). A QEMU TB holds at most 512 instructions, so the bit is free.
+///
+/// The producer sets it for blocks whose bytes the consumer may not be able to
+/// read from the program image: code outside the main binary's code range
+/// (JIT buffers, shared objects, the vDSO), and every later version of a start
+/// PC whose bytes changed (self-modifying code). The consumer decodes such a
+/// block from these bytes, keyed by block ID, unless they equal what its
+/// program image holds at those PCs.
+pub const BBT_DESC_HAS_CODE: u16 = 0x8000;
 
 /// Flag bit in a dictionary entry's per-instruction size byte: every execution
 /// of this instruction carries exactly one `MASK` record. Instruction sizes are
@@ -376,6 +401,9 @@ pub struct BlockDesc {
     /// means no slot is flagged -- the common case, and what a block with no
     /// masked op (or a run with `mask_capture=off`) decodes to.
     pub mask_slots: Vec<bool>,
+    /// The block's raw instruction bytes ([`BBT_DESC_HAS_CODE`]), `sum(insn_sizes)`
+    /// long, when the producer shipped them.
+    pub code: Option<Vec<u8>>,
 }
 
 impl BlockDesc {
@@ -406,10 +434,36 @@ impl BlockDesc {
 /// any record can name it — so a live-tailing consumer can always resolve an ID
 /// it has just seen.
 pub fn encode_block_desc(out: &mut Vec<u8>, id: u32, start_pc: u64, insn_sizes: &[u8]) {
+    encode_block_desc_with_code(out, id, start_pc, insn_sizes, None);
+}
+
+/// As [`encode_block_desc`], optionally followed by the block's raw
+/// instruction bytes (flagged with [`BBT_DESC_HAS_CODE`]). `code` must be
+/// exactly as long as the sizes sum to.
+pub fn encode_block_desc_with_code(
+    out: &mut Vec<u8>,
+    id: u32,
+    start_pc: u64,
+    insn_sizes: &[u8],
+    code: Option<&[u8]>,
+) {
+    let n = u16::try_from(insn_sizes.len())
+        .ok()
+        .filter(|&n| n & BBT_DESC_HAS_CODE == 0)
+        .expect("BBT dictionary entry: too many instructions for the n_insns field");
+    debug_assert!(code.is_none_or(|c| c.len()
+        == insn_sizes
+            .iter()
+            .map(|&b| usize::from(b & !BBT_DESC_MASK_SLOT))
+            .sum::<usize>()));
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&start_pc.to_le_bytes());
-    out.extend_from_slice(&(insn_sizes.len() as u16).to_le_bytes());
+    let flag = if code.is_some() { BBT_DESC_HAS_CODE } else { 0 };
+    out.extend_from_slice(&(n | flag).to_le_bytes());
     out.extend_from_slice(insn_sizes);
+    if let Some(code) = code {
+        out.extend_from_slice(code);
+    }
 }
 
 /// One dictionary size byte: the instruction's size, flagged with
@@ -418,6 +472,26 @@ pub fn encode_block_desc(out: &mut Vec<u8>, id: u32, start_pc: u64, insn_sizes: 
 pub fn desc_size_byte(size: u8, mask_slot: bool) -> u8 {
     debug_assert!(size & BBT_DESC_MASK_SLOT == 0);
     size | if mask_slot { BBT_DESC_MASK_SLOT } else { 0 }
+}
+
+/// Frame the dictionary entry at the front of `bytes` without decoding it:
+/// `(id, n_insns, entry length in bytes)`, or `None` if it is truncated. For
+/// accounting walkers; [`decode_block_descs`] is the validating decoder.
+pub fn desc_entry_frame(bytes: &[u8]) -> Option<(u32, usize, usize)> {
+    let id = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+    let n_field = u16::from_le_bytes(bytes.get(12..14)?.try_into().ok()?);
+    let n = usize::from(n_field & !BBT_DESC_HAS_CODE);
+    let sizes = bytes.get(14..14 + n)?;
+    let code: usize = if n_field & BBT_DESC_HAS_CODE != 0 {
+        sizes
+            .iter()
+            .map(|&b| usize::from(b & !BBT_DESC_MASK_SLOT))
+            .sum()
+    } else {
+        0
+    };
+    let len = 14 + n + code;
+    (bytes.len() >= len).then_some((id, n, len))
 }
 
 /// Decode a run of dictionary entries written by [`encode_block_desc`].
@@ -432,7 +506,9 @@ pub fn decode_block_descs(mut bytes: &[u8]) -> Result<Vec<BlockDesc>, String> {
         }
         let id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         let start_pc = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
-        let n = usize::from(u16::from_le_bytes(bytes[12..14].try_into().unwrap()));
+        let n_field = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
+        let has_code = n_field & BBT_DESC_HAS_CODE != 0;
+        let n = usize::from(n_field & !BBT_DESC_HAS_CODE);
         if bytes.len() < 14 + n {
             return Err(format!(
                 "truncated BBT dictionary entry for id {id}: needs {n} size byte(s), \
@@ -460,13 +536,30 @@ pub fn decode_block_descs(mut bytes: &[u8]) -> Result<Vec<BlockDesc>, String> {
                 mask_slots[i] = true;
             }
         }
+        let mut used = 14 + n;
+        let code = if has_code {
+            let len: usize = insn_sizes.iter().map(|&s| usize::from(s)).sum();
+            if bytes.len() < used + len {
+                return Err(format!(
+                    "truncated BBT dictionary entry for id {id}: needs {len} code byte(s), \
+                     {} left",
+                    bytes.len() - used
+                ));
+            }
+            let code = bytes[used..used + len].to_vec();
+            used += len;
+            Some(code)
+        } else {
+            None
+        };
         out.push(BlockDesc {
             id,
             start_pc,
             insn_sizes,
             mask_slots,
+            code,
         });
-        bytes = &bytes[14 + n..];
+        bytes = &bytes[used..];
     }
     Ok(out)
 }
@@ -504,7 +597,7 @@ pub fn parse_chunk(buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if buf.len() < 12 {
         return Err(format!("BBT chunk too short: {} byte(s)", buf.len()));
     }
-    if &buf[0..3] == b"BBT" && buf[3] != BBT_CHUNK_MAGIC[3] {
+    if &buf[0..3] == b"BBT" && buf[0..4] != BBT_CHUNK_MAGIC && buf[0..4] != BBT_CHUNK_MAGIC_COMPAT {
         return Err(format!(
             "BBT chunk of format {:?}, but this decoder reads {:?}: the trace was \
              recorded by a different turbo tracer version. Re-record it with the \
@@ -513,7 +606,7 @@ pub fn parse_chunk(buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
             String::from_utf8_lossy(&BBT_CHUNK_MAGIC),
         ));
     }
-    if buf[0..4] != BBT_CHUNK_MAGIC {
+    if buf[0..4] != BBT_CHUNK_MAGIC && buf[0..4] != BBT_CHUNK_MAGIC_COMPAT {
         return Err(format!(
             "not a BBT chunk: expected magic {:?}, got {:?}. This usually means an \
              E-Trace stream is being decoded as BBT (or the reverse) -- check the \
@@ -667,6 +760,7 @@ mod tests {
             start_pc: 0x1000,
             insn_sizes: vec![4, 2, 2, 4],
             mask_slots: vec![],
+            code: None,
         };
         assert_eq!(d.pcs(), vec![0x1000, 0x1004, 0x1006, 0x1008]);
     }
@@ -763,5 +857,39 @@ mod tests {
         // The magic exists so this fails loudly rather than decoding as garbage.
         let err = parse_chunk(&[0u8; 64]).unwrap_err();
         assert!(err.contains("not a BBT chunk"), "{err}");
+    }
+
+    #[test]
+    fn dictionary_entries_carry_optional_code_bytes() {
+        let mut d = Vec::new();
+        encode_block_desc(&mut d, 0, 0x1000, &[4, 2]);
+        let code = [0x93, 0x02, 0x00, 0x00, 0x82, 0x80];
+        encode_block_desc_with_code(
+            &mut d,
+            1,
+            0x7fff_0000,
+            &[4, desc_size_byte(2, true)],
+            Some(&code),
+        );
+        encode_block_desc(&mut d, 2, 0x2000, &[4]);
+        let descs = decode_block_descs(&d).unwrap();
+        assert_eq!(descs.len(), 3);
+        assert_eq!(descs[0].code, None);
+        assert_eq!(descs[1].code.as_deref(), Some(&code[..]));
+        assert_eq!(descs[1].insn_sizes, vec![4, 2]);
+        assert!(descs[1].is_mask_slot(1));
+        assert_eq!(descs[2].start_pc, 0x2000);
+        // A truncated code section is refused, not misparsed.
+        let cut = &d[..d.len() - 16];
+        assert!(decode_block_descs(cut).is_err());
+    }
+
+    #[test]
+    fn bbt2_chunks_are_still_read() {
+        let mut c = encode_chunk(&[], &[]);
+        c[0..4].copy_from_slice(&BBT_CHUNK_MAGIC_COMPAT);
+        assert!(parse_chunk(&c).is_ok());
+        c[3] = b'1';
+        assert!(parse_chunk(&c).is_err());
     }
 }

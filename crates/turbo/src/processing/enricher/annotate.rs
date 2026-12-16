@@ -199,6 +199,8 @@ pub fn render_all(
     for (fkey, records) in by_func {
         let name = if fkey == usize::MAX {
             "(unknown)".to_string()
+        } else if fkey == super::engine::SHIPPED_CODE_FUNC_INDEX {
+            super::engine::SHIPPED_CODE_FUNC_NAME.to_string()
         } else {
             resolver
                 .from_index(fkey)

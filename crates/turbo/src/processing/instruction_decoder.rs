@@ -393,12 +393,11 @@ impl InstructionDecoder {
     /// Build a decoder directly over a raw block of instruction bytes mapped at
     /// `text_addr`, bypassing ELF parsing.
     ///
-    /// Test-only: unit tests for consumers of the decoder (e.g. the run cache's
-    /// termination rules) need a handful of hand-assembled instructions at known
-    /// addresses, and wrapping those in a synthetic ELF would add a lot of
-    /// machinery that tests nothing. There is no `elf_data`, so any of the
-    /// symbol/string helpers on this type will find nothing.
-    #[cfg(test)]
+    /// Used for code that has no ELF behind it -- a BBT block whose bytes the
+    /// tracer shipped in its dictionary entry (JIT or rewritten code) -- and by
+    /// unit tests that need a handful of hand-assembled instructions at known
+    /// addresses. There is no `elf_data`, so any of the symbol/string helpers
+    /// on this type will find nothing.
     pub(crate) fn from_exec_bytes(text_addr: u64, exec_bytes: &[u8]) -> Self {
         let target = get_riscv_isa_target();
         let table = build_table(exec_bytes, &target, crate::common::SYSTEM_VLEN.get_bytes());

@@ -39,7 +39,7 @@ type OpenRoiStarts = rustc_hash::FxHashMap<usize, Vec<OpenRoiStart>>;
 
 use crate::processing::enricher::SharedTrace;
 use crate::processing::function_lookup::{ElfResolver, MultiResolver};
-use crate::processing::instruction_decoder::{MultiDecoder, RoiMarker};
+use crate::processing::instruction_decoder::{InstructionDecoder, MultiDecoder, RoiMarker};
 use crate::processing::{BbtBlock, ElfMetadata};
 
 /// The side-channel inputs a decoded batch carries into the enricher, alongside
@@ -278,6 +278,32 @@ pub struct Enricher {
     block_cache: super::block_cache::BlockCache,
     /// Fast-path coverage counters, reported once per hart at `debug` level.
     fast_stats: FastPathStats,
+    /// BBT blocks whose dictionary entry shipped raw instruction bytes, by
+    /// dictionary ID: `Some(decoder)` over those bytes when the program image
+    /// does not hold them (JIT or rewritten code), `None` when it does (the
+    /// block takes the ordinary image path). Decided once per ID.
+    shipped_code: rustc_hash::FxHashMap<u32, Option<InstructionDecoder>>,
+    /// Code records from `<workdir>/jit/*.jitdump` (the tracer's dump of code
+    /// in anonymous memory), loaded on first need and re-read whenever a block
+    /// finds no record: the files appear while a live run is in flight.
+    jitdumps: Vec<turbo_tracer_shared::jitdump::JitCode>,
+}
+
+/// Function index of the bucket that code decoded from shipped bytes (JIT or
+/// rewritten code, which has no symbols) is counted under. `usize::MAX` is
+/// already "(unknown)" in the reports; resolver indices never get near either.
+pub(crate) const SHIPPED_CODE_FUNC_INDEX: usize = usize::MAX - 1;
+/// Name of the [`SHIPPED_CODE_FUNC_INDEX`] bucket.
+pub(crate) const SHIPPED_CODE_FUNC_NAME: &str = "[jit]";
+
+/// Where the instructions being committed are decoded from.
+#[derive(Clone, Copy, Debug)]
+enum CodeSrc {
+    /// Module `i` of the program image (`Modules::decoder.dec[i]`).
+    Module(usize),
+    /// The bytes shipped with BBT block `id`'s dictionary entry: code the
+    /// program image does not hold. Has no symbols.
+    Shipped(u32),
 }
 
 /// Diagnostics for the batched fast path. `mismatches` is the interesting one:
@@ -305,6 +331,9 @@ struct FastPathStats {
     /// a time. Nonzero only when assembly capture is on, or when a block's memo
     /// could not be built at all (see `BlockCache::intern`).
     blocks_unmemoized: u64,
+    /// BBT block entries decoded from their shipped bytes (JIT or rewritten
+    /// code), one instruction at a time.
+    blocks_shipped: u64,
     /// VL values handed to this enricher, over every batch. Reported as trace
     /// metadata; counted here because the BBT path receives them one at a time,
     /// attached to the block that produced them.
@@ -419,6 +448,8 @@ impl Enricher {
             run_caches: Vec::new(),
             block_cache: super::block_cache::BlockCache::new(0),
             fast_stats: FastPathStats::default(),
+            shipped_code: rustc_hash::FxHashMap::default(),
+            jitdumps: Vec::new(),
         }
     }
 
@@ -586,7 +617,7 @@ impl Enricher {
             }
             self.fast_stats.blocks_seen += 1;
             self.model_block_cache(&block, &ctx)?;
-            self.commit_block(&mut ctx, block.id, block.pcs)?;
+            self.commit_block(&mut ctx, block.id, block.pcs, block.code)?;
         }
         self.end_batch(ctx)
     }
@@ -644,7 +675,37 @@ impl Enricher {
     /// count at each of them, in `commit_one`; the decoder has already checked
     /// the block brought exactly that many, so nothing here classifies an
     /// instruction as masked.
-    fn commit_block(&mut self, ctx: &mut LoopCtx, id: u32, pcs: &[u64]) -> Result<()> {
+    fn commit_block(
+        &mut self,
+        ctx: &mut LoopCtx,
+        id: u32,
+        pcs: &[u64],
+        code: Option<&[u8]>,
+    ) -> Result<()> {
+        // Code the program image does not hold: decode from the shipped bytes,
+        // keyed by block ID (never by PC, which rewritten code reuses), one
+        // instruction at a time. The memo caches key on PC and the image, so
+        // they are bypassed rather than taught a second identity.
+        let shipped = match code {
+            Some(code) => self.uses_shipped_code(id, pcs, code),
+            // No bytes in the dictionary: still fine if the image covers the
+            // block, else fall back to the tracer's jitdump files.
+            None => {
+                self.shipped_code.get(&id).is_some_and(Option::is_some)
+                    || (self.modules.decoder.find_decoder_for(pcs[0]).is_none()
+                        && self.load_jitdump_code(id, pcs))
+            }
+        };
+        {
+            if shipped {
+                self.fast_stats.blocks_shipped += 1;
+                for i in 0..pcs.len() {
+                    self.commit_one(ctx, CodeSrc::Shipped(id), pcs, i)?;
+                }
+                return Ok(());
+            }
+        }
+
         // A block whose memo could not be built (undecodable PC, straddled
         // function, ...) routes to the per-instruction path, which is always
         // correct.
@@ -675,7 +736,7 @@ impl Enricher {
                             pcs[i]
                         ))
                     })?;
-                self.commit_one(ctx, module_index, pcs, i)?;
+                self.commit_one(ctx, CodeSrc::Module(module_index), pcs, i)?;
             }
             return Ok(());
         };
@@ -685,7 +746,7 @@ impl Enricher {
                 // A `vsetvl*`, a `vl*ff`, or an ROI marker: its dynamic effect
                 // is what the per-instruction path exists for.
                 super::block_cache::SegmentKind::Single(off) => {
-                    self.commit_one(ctx, module_index, pcs, off as usize)?;
+                    self.commit_one(ctx, CodeSrc::Module(module_index), pcs, off as usize)?;
                     continue;
                 }
                 super::block_cache::SegmentKind::Run { off, len } => (off, len),
@@ -713,7 +774,7 @@ impl Enricher {
                 // Memo full (more than MAX_MEMO_ENTRIES distinct vtypes for this
                 // segment): commit its instructions individually this time.
                 for i in off..off + len {
-                    self.commit_one(ctx, module_index, pcs, i as usize)?;
+                    self.commit_one(ctx, CodeSrc::Module(module_index), pcs, i as usize)?;
                 }
                 continue;
             };
@@ -840,6 +901,89 @@ impl Enricher {
         Ok(())
     }
 
+    /// Whether BBT block `id`, whose entry shipped `code`, must be decoded from
+    /// those bytes: true unless the program image holds exactly them at `pcs`.
+    /// Decided (and the decoder built) once per ID.
+    fn uses_shipped_code(&mut self, id: u32, pcs: &[u64], code: &[u8]) -> bool {
+        let modules = &self.modules;
+        self.shipped_code
+            .entry(id)
+            .or_insert_with(|| {
+                let start = pcs[0];
+                let ends = pcs[1..].iter().copied().chain([start + code.len() as u64]);
+                let in_image = pcs.iter().zip(ends).all(|(&pc, end)| {
+                    let at = (pc - start) as usize..(end - start) as usize;
+                    modules
+                        .decoder
+                        .find_decoder_for(pc)
+                        .and_then(|d| d.encoded_bytes_at(pc, (end - pc) as u8))
+                        .is_some_and(|img| img == &code[at])
+                });
+                if in_image {
+                    return None;
+                }
+                log::debug!(
+                    "BBT block {id} at {start:#x} ({} insn(s)): not in the program image, \
+                     decoding from its shipped bytes",
+                    pcs.len()
+                );
+                Some(InstructionDecoder::from_exec_bytes(start, code))
+            })
+            .is_some()
+    }
+
+    /// Find block `id` in the tracer's jitdump files and, if found, register a
+    /// decoder over its bytes under `id` (as for dictionary-shipped code).
+    ///
+    /// Prefers the record whose `code_index` is `id`; otherwise the most
+    /// recent record (highest index not after `id`) covering the whole block,
+    /// which is what was in memory when the block was translated.
+    fn load_jitdump_code(&mut self, id: u32, pcs: &[u64]) -> bool {
+        let Some(dir) = self.output_dir.clone() else {
+            return false;
+        };
+        let start = pcs[0];
+        let last = pcs[pcs.len() - 1];
+        let pick = |recs: &[turbo_tracer_shared::jitdump::JitCode]| -> Option<Vec<u8>> {
+            // The last instruction's size is unknown here: take 2 bytes, then
+            // let the decoder read up to 4 if the record has them.
+            let fits =
+                |r: &&turbo_tracer_shared::jitdump::JitCode| r.covers(start, last + 2 - start);
+            let r = recs
+                .iter()
+                .filter(fits)
+                .find(|r| r.index == u64::from(id))
+                .or_else(|| {
+                    recs.iter()
+                        .filter(fits)
+                        .filter(|r| r.index <= u64::from(id))
+                        .max_by_key(|r| r.index)
+                })?;
+            let end = (last + 4).min(r.addr + r.code.len() as u64);
+            r.bytes_at(start, end - start).map(<[u8]>::to_vec)
+        };
+        let mut bytes = pick(&self.jitdumps);
+        if bytes.is_none() {
+            let (recs, errors) = turbo_tracer_shared::jitdump::read_jitdump_dir(&dir);
+            for e in errors {
+                log::warn!("{e}");
+            }
+            self.jitdumps = recs;
+            bytes = pick(&self.jitdumps);
+        }
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        log::debug!(
+            "BBT block {id} at {start:#x}: no dictionary bytes, decoding from the jitdump in {}",
+            dir.join(turbo_tracer_shared::jitdump::JIT_DUMP_DIR)
+                .display()
+        );
+        self.shipped_code
+            .insert(id, Some(InstructionDecoder::from_exec_bytes(start, &bytes)));
+        true
+    }
+
     /// Commit every instruction of one contiguous PC window, in order.
     ///
     /// The window is a whole E-Trace batch on that path and a single BBT block on
@@ -868,7 +1012,7 @@ impl Enricher {
                 continue;
             }
 
-            self.commit_one(ctx, module_index, pcs, i)?;
+            self.commit_one(ctx, CodeSrc::Module(module_index), pcs, i)?;
             i += 1;
         }
         Ok(())
@@ -1014,13 +1158,20 @@ impl Enricher {
     fn commit_one(
         &mut self,
         ctx: &mut LoopCtx,
-        module_index: usize,
+        src: CodeSrc,
         window: &[u64],
         index: usize,
     ) -> Result<()> {
         let pc = window[index];
         let vlen_bytes = ctx.vlen_bytes;
-        let decoder = &self.modules.decoder.dec[module_index];
+        let decoder = match src {
+            CodeSrc::Module(m) => &self.modules.decoder.dec[m],
+            CodeSrc::Shipped(id) => self
+                .shipped_code
+                .get(&id)
+                .and_then(Option::as_ref)
+                .expect("a shipped-code block has its decoder built before commit"),
+        };
         self.fast_stats.slow_instrs += 1;
 
         // Decode instruction at this PC (with its cached classification and
@@ -1041,7 +1192,24 @@ impl Enricher {
                     // returned index is global (offset-adjusted), so it
                     // stays unique across every module for
                     // `StatsAccumulator`'s function map.
-                    match self.modules.resolver.resolve_in_module(module_index, pc) {
+                    let resolved = match src {
+                        CodeSrc::Module(m) => self.modules.resolver.resolve_in_module(m, pc),
+                        // Rewritten code inside a known function keeps that
+                        // function's name (the cached range above would give
+                        // it anyway); code no symbol covers -- a JIT buffer --
+                        // goes to one `[jit]` bucket, scoped to this block.
+                        CodeSrc::Shipped(_) => self
+                            .modules
+                            .resolver
+                            .module_for(pc)
+                            .and_then(|m| self.modules.resolver.resolve_in_module(m, pc))
+                            .or(Some((
+                                SHIPPED_CODE_FUNC_NAME,
+                                SHIPPED_CODE_FUNC_INDEX,
+                                window[0]..window[window.len() - 1] + 4,
+                            ))),
+                    };
+                    match resolved {
                         Some((name, index, range)) => {
                             ctx.cached_func_range = Some((range, name.to_owned(), index));
                         }
@@ -1685,13 +1853,14 @@ impl Enricher {
             log::debug!(
                 "hart {}: BBT block memo: {} block entries committed over {} distinct \
                  static blocks ({} unusable), {} (segment, vtype) aggregates built; \
-                 {} entries committed without a memo",
+                 {} entries committed without a memo, {} decoded from shipped bytes",
                 self.hart_id,
                 s.blocks_seen,
                 self.block_cache.blocks_interned(),
                 self.block_cache.blocks_unusable(),
                 self.block_cache.deltas_built(),
                 s.blocks_unmemoized,
+                s.blocks_shipped,
             );
         }
     }
@@ -1952,5 +2121,201 @@ mod tests {
             format!("{err:#}").contains("flags 2 instruction"),
             "{err:#}"
         );
+    }
+}
+
+/// Code the program image does not hold -- a JIT buffer, or text rewritten at
+/// run time -- arrives with its bytes in the BBT dictionary entry and must be
+/// decoded from them, by block ID, rather than looked up in the ELF by PC.
+#[cfg(test)]
+mod shipped_code_tests {
+    use super::*;
+    use crate::processing::data_processor::{BbtDecoder, TraceBatch};
+    use turbo_tracer_shared::bbt::{bbt_block, bbt_vl, encode_block_desc_with_code, encode_chunk};
+
+    /// An anonymous-`mmap` address, far from the test binary's text.
+    const JIT_PC: u64 = 0x7fff_0000;
+    /// `_start` of `vmask_carry_merge.riscv`: `li t0, 8; vsetvli zero, t0, e64, m1, ta, mu`.
+    const START_PC: u64 = 0x1010c;
+    const ADD_T0_T0_A0: u32 = 0x00a2_82b3;
+    const SUB_T0_T0_A0: u32 = 0x40a2_82b3;
+    const ADDI_A0_A0_M1: u32 = 0xfff5_0513;
+    const LI_T0_8: u32 = 0x0080_0293;
+    const ORI_T0_ZERO_8: u32 = 0x0080_6293;
+    const VSETVLI: u32 = 0x0582_f057;
+
+    fn words(ws: &[u32]) -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// `(name, instructions, instruction_mix)` per function, sorted by name.
+    fn enrich(dict: &[u8], records: &[u32]) -> Vec<(String, u64, BTreeMap<String, u64>)> {
+        crate::common::SYSTEM_VLEN.set_bytes(128);
+        let bin =
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
+        let mut enricher = Enricher::new(&ElfMetadata::new(bin))
+            .unwrap()
+            .with_annotate(true);
+        let chunk = encode_chunk(dict, &words(records));
+        let mut result = Ok(());
+        BbtDecoder::new()
+            .decode_chunk(&chunk, |batch| {
+                if let TraceBatch::Blocks(blocks) = batch {
+                    result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
+                }
+            })
+            .unwrap();
+        result.unwrap();
+        enricher.apply_deferred_instruction_mix();
+        let mut out: Vec<_> = enricher
+            .performance_data()
+            .functions
+            .iter()
+            .map(|f| {
+                (
+                    f.name.to_string(),
+                    f.instructions,
+                    f.instruction_mix.clone(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    use std::collections::BTreeMap;
+
+    /// A JIT loop body rewritten in place (`add` -> `sub`, as toyjit-style
+    /// patching does): two dictionary IDs at one PC, neither in the ELF. Each
+    /// execution must be decoded from its own ID's bytes -- keyed by PC, the
+    /// second version would be counted as the first.
+    #[test]
+    fn jit_code_is_decoded_from_shipped_bytes_by_block_id() {
+        let mut d = Vec::new();
+        let v1 = words(&[ADD_T0_T0_A0, ADDI_A0_A0_M1]);
+        let v2 = words(&[SUB_T0_T0_A0, ADDI_A0_A0_M1]);
+        encode_block_desc_with_code(&mut d, 0, JIT_PC, &[4, 4], Some(&v1));
+        encode_block_desc_with_code(&mut d, 1, JIT_PC, &[4, 4], Some(&v2));
+        let got = enrich(
+            &d,
+            &[
+                bbt_block(0),
+                bbt_block(0),
+                bbt_block(0),
+                bbt_block(1),
+                bbt_block(1),
+            ],
+        );
+        assert_eq!(got.len(), 1, "everything lands in one bucket: {got:?}");
+        let (name, n, mix) = &got[0];
+        assert_eq!(name, SHIPPED_CODE_FUNC_NAME);
+        assert_eq!(*n, 10);
+        assert_eq!(mix.get("add"), Some(&3));
+        assert_eq!(mix.get("sub"), Some(&2));
+        assert_eq!(mix.get("addi"), Some(&5));
+    }
+
+    /// Shipped bytes that match the image take the ordinary path (memo
+    /// caches); shipped bytes that differ from the image at the same PC --
+    /// self-modifying code -- are decoded from the shipment instead, and still
+    /// count under the function whose symbol covers the PC.
+    #[test]
+    fn shipped_bytes_are_used_only_where_the_image_differs() {
+        let mut d = Vec::new();
+        let same = words(&[LI_T0_8, VSETVLI]);
+        let rewritten = words(&[ORI_T0_ZERO_8, VSETVLI]);
+        encode_block_desc_with_code(&mut d, 0, START_PC, &[4, 4], Some(&same));
+        encode_block_desc_with_code(&mut d, 1, START_PC, &[4, 4], Some(&rewritten));
+        let got = enrich(
+            &d,
+            &[
+                bbt_block(0),
+                bbt_vl(2),
+                bbt_block(1),
+                bbt_vl(2),
+                bbt_block(1),
+                bbt_vl(2),
+            ],
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (name, n, mix) = &got[0];
+        assert_eq!((name.as_str(), *n), ("_start", 6));
+        // The image's `li` (an `addi`) once, the rewritten `ori` twice: the
+        // version at the same PC is a separate instruction, not more `addi`s.
+        assert_eq!(mix.get("addi"), Some(&1), "{mix:?}");
+        assert_eq!(mix.get("ori"), Some(&2), "{mix:?}");
+        assert_eq!(mix.get("vsetvli"), Some(&3), "{mix:?}");
+    }
+
+    /// A block outside the image with no dictionary bytes is decoded from the
+    /// tracer's jitdump file in `<workdir>/jit/`, matched by block ID even
+    /// when another version of the code sits at the same address.
+    #[test]
+    fn code_without_dictionary_bytes_is_read_from_the_jitdump() {
+        use turbo_tracer_shared::jitdump::{write_jitdump, JitCode};
+        crate::common::SYSTEM_VLEN.set_bytes(128);
+        let dir = std::env::temp_dir().join(format!("turbo_jitdump_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (index, first) in [(0, ADD_T0_T0_A0), (1, SUB_T0_T0_A0)] {
+            let code = JitCode {
+                addr: JIT_PC,
+                index,
+                name: format!("v{index}"),
+                code: words(&[first, ADDI_A0_A0_M1]),
+            };
+            write_jitdump(&dir, &code, 1, 1).unwrap();
+        }
+        let bin =
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
+        let mut enricher = Enricher::new(&ElfMetadata::new(bin))
+            .unwrap()
+            .with_annotate(true)
+            .with_output_dir(dir.clone());
+        let mut d = Vec::new();
+        encode_block_desc_with_code(&mut d, 0, JIT_PC, &[4, 4], None);
+        encode_block_desc_with_code(&mut d, 1, JIT_PC, &[4, 4], None);
+        let chunk = encode_chunk(&d, &words(&[bbt_block(0), bbt_block(1), bbt_block(1)]));
+        let mut result = Ok(());
+        BbtDecoder::new()
+            .decode_chunk(&chunk, |batch| {
+                if let TraceBatch::Blocks(blocks) = batch {
+                    result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
+                }
+            })
+            .unwrap();
+        result.unwrap();
+        enricher.apply_deferred_instruction_mix();
+        let pd = enricher.performance_data();
+        let f = pd
+            .functions
+            .iter()
+            .find(|f| &*f.name == SHIPPED_CODE_FUNC_NAME)
+            .unwrap();
+        assert_eq!(f.instructions, 6);
+        assert_eq!(f.instruction_mix.get("add"), Some(&1));
+        assert_eq!(f.instruction_mix.get("sub"), Some(&2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No dictionary bytes and no jitdump either: still an error, since
+    /// dropping the block would under-count the run.
+    #[test]
+    fn code_found_nowhere_is_still_refused() {
+        crate::common::SYSTEM_VLEN.set_bytes(128);
+        let bin =
+            crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
+        let mut enricher = Enricher::new(&ElfMetadata::new(bin)).unwrap();
+        let mut d = Vec::new();
+        encode_block_desc_with_code(&mut d, 0, JIT_PC, &[4], None);
+        let chunk = encode_chunk(&d, &words(&[bbt_block(0)]));
+        let mut result = Ok(());
+        BbtDecoder::new()
+            .decode_chunk(&chunk, |batch| {
+                if let TraceBatch::Blocks(blocks) = batch {
+                    result = enricher.transform_blocks(blocks, BatchSideChannels::EMPTY);
+                }
+            })
+            .unwrap();
+        assert!(result.is_err());
     }
 }

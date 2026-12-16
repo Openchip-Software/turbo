@@ -1743,7 +1743,7 @@ fn resolve_trace_format(
     // The trace logs must be in the wire format this decoder reads. Checked
     // here, before any decode thread starts, so the user gets one clear
     // message; the chunk magic would refuse them too, per chunk.
-    if meta.bbt_format != turbo_tracer_shared::bbt::BBT_FORMAT_VERSION {
+    if !turbo_tracer_shared::bbt::bbt_format_readable(meta.bbt_format) {
         let written = match meta.bbt_format {
             0 => "an older revision (the file predates the field)".to_string(),
             n => format!("revision {n}"),

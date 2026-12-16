@@ -201,6 +201,27 @@ impl MemReplay {
         let mut ops = Vec::new();
         let mut pending_sew = None;
         for (off, &pc) in block.pcs.iter().enumerate() {
+            // Shipped bytes are what QEMU actually translated, so they win over
+            // the image (which may not hold this PC, or hold older bytes).
+            let shipped = block.code.map(|code| {
+                let at = (pc - block.pcs[0]) as usize;
+                code.get(at..at + 4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes)
+                    // A trailing 2-byte instruction: never a vector op.
+                    .or_else(|| {
+                        code.get(at..at + 2)
+                            .map(|b| u32::from(u16::from_le_bytes(b.try_into().unwrap())))
+                    })
+            });
+            if let Some(word) = shipped {
+                if let Some(sew) = word.and_then(vsetvl_static_sew_bits) {
+                    pending_sew = Some(sew);
+                } else if let Some(op) = word.and_then(VecMemOp::decode) {
+                    ops.push((off as u32, op));
+                }
+                continue;
+            }
             let word = self.word_at(pc);
             if let Some(sew) = word.and_then(vsetvl_static_sew_bits) {
                 // Applies from the next block: a `vsetvl*` ends its block.

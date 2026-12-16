@@ -276,7 +276,40 @@ pub struct PcProfile {
     pending_cache: FxHashMap<u64, crate::common::CacheCounts>,
 }
 
+/// The low four bytes of an encoding, packed as [`PcRecord::bytes`] holds them.
+fn pack_bytes(ins_bytes: &[u8]) -> u32 {
+    let mut arr = [0u8; 4];
+    for (i, b) in ins_bytes.iter().take(4).enumerate() {
+        arr[i] = *b;
+    }
+    u32::from_le_bytes(arr)
+}
+
+/// Record key for a second (third, ...) instruction seen at `pc`: code rewritten
+/// at run time (JIT, self-modifying), which the tracer ships per block. Bit 63
+/// keeps it clear of every real PC, so the ordinary per-PC lookups never hit it;
+/// it is a function of `(pc, bytes)` alone, so every hart and the per-hart merge
+/// agree on it.
+fn version_key(pc: u64, bytes: u32) -> u64 {
+    let h = turbo_tracer_shared::fnv1a_hash_64(
+        &[pc.to_le_bytes().as_slice(), &bytes.to_le_bytes()].concat(),
+    );
+    (1 << 63) | (h >> 1)
+}
+
 impl PcProfile {
+    /// The key `ins_bytes` at `pc` is recorded under: the PC, unless the record
+    /// there holds a different instruction.
+    #[inline]
+    fn key_for(&self, pc: u64, ins_bytes: &[u8]) -> u64 {
+        match self.records.get(&pc) {
+            Some(rec) if rec.bytes != pack_bytes(ins_bytes) => {
+                version_key(pc, pack_bytes(ins_bytes))
+            }
+            _ => pc,
+        }
+    }
+
     /// Create a profile; `enabled == false` makes [`record`](Self::record) a
     /// no-op so the hot loop pays nothing when annotation is not requested.
     pub fn new(enabled: bool) -> Self {
@@ -383,9 +416,10 @@ impl PcProfile {
         let elems = delta.elems;
         let current_sew = delta.sew;
 
+        let key = self.key_for(pc, ins_bytes);
         let rec = self
             .records
-            .entry(pc)
+            .entry(key)
             .or_insert_with(|| PcRecord::unexecuted(pc, ins, ins_bytes, func_index));
 
         rec.exec_count += 1;
@@ -447,9 +481,10 @@ impl PcProfile {
         let elems = delta.elems;
         let current_sew = delta.sew;
 
+        let key = self.key_for(pc, ins_bytes);
         let rec = self
             .records
-            .entry(pc)
+            .entry(key)
             .or_insert_with(|| PcRecord::unexecuted(pc, ins, ins_bytes, func_index));
 
         rec.exec_count += n;
@@ -468,8 +503,12 @@ impl PcProfile {
     /// Fold another profile's records into this one (used to merge per-hart
     /// profiles before report generation).
     pub fn merge_from(&mut self, other: &PcProfile) {
-        for (pc, o) in &other.records {
-            match self.records.get_mut(pc) {
+        for o in other.records.values() {
+            let key = match self.records.get(&o.pc) {
+                Some(e) if e.bytes != o.bytes => version_key(o.pc, o.bytes),
+                _ => o.pc,
+            };
+            match self.records.get_mut(&key) {
                 Some(e) => {
                     e.exec_count += o.exec_count;
                     e.vector_elems += o.vector_elems;
@@ -496,7 +535,7 @@ impl PcProfile {
                     }
                 }
                 None => {
-                    self.records.insert(*pc, o.clone());
+                    self.records.insert(key, o.clone());
                 }
             }
         }
