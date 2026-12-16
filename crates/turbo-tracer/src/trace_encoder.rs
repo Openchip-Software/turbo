@@ -711,12 +711,8 @@ impl TraceEncoder {
 /// tail rather than erroring: this is accounting, not decoding.
 fn count_dict_entries(mut bytes: &[u8]) -> u64 {
     let mut n = 0;
-    while bytes.len() >= 14 {
-        let insns = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
-        if bytes.len() < 14 + insns {
-            break;
-        }
-        bytes = &bytes[14 + insns..];
+    while let Some((_, _, len)) = turbo_tracer_shared::bbt::desc_entry_frame(bytes) {
+        bytes = &bytes[len..];
         n += 1;
     }
     n

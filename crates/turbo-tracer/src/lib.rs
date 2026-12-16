@@ -106,8 +106,8 @@ use vl_compute::{
 
 use std::sync::Mutex;
 use turbo_tracer_shared::bbt::{
-    bbt_block, desc_size_byte, encode_block_desc, MemGroupKind, BBT_ADDR_BITS, BBT_DESC_MASK_SLOT,
-    BBT_MAX_BLOCK_ID,
+    bbt_block, desc_size_byte, encode_block_desc_with_code, MemGroupKind, BBT_ADDR_BITS,
+    BBT_DESC_MASK_SLOT, BBT_MAX_BLOCK_ID,
 };
 use turbo_tracer_shared::vmem::{
     inactive_lanes, indexed_lines, mask_site, sew_bits_from_vtype, MaskSite, VecMemOp,
@@ -1408,6 +1408,11 @@ struct TurboTracePlugin {
     /// without re-querying the QEMU plugin API. `None` until the first vCPU
     /// init.
     meminfo: Option<turbo_tracer_shared::MemMapInfo>,
+    /// Host mappings of this QEMU process, `(start, end, anonymous)`, parsed
+    /// from `/proc/self/maps` and re-read whenever a host address misses. In
+    /// user mode guest memory is host memory, so a block whose host address is
+    /// in an anonymous mapping is code no file holds: a JIT buffer.
+    host_maps: Vec<(u64, u64, bool)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1515,6 +1520,7 @@ impl Default for TurboTracePlugin {
             mem_capture: true,
             mask_capture: true,
             meminfo: None,
+            host_maps: Vec::new(),
         }
     }
 }
@@ -2039,13 +2045,95 @@ impl TurboTracePlugin {
                     "BBT dictionary exceeded {BBT_MAX_BLOCK_ID} blocks. A guest that keeps                      generating new code (self-modifying or JIT) grows this without bound                      by design; it needs the SYNC-and-restart-dictionary handling the                      format reserves space for."
                 )
             });
+        // Ship the block's bytes when the consumer may not be able to read them
+        // from the program image: code outside the main binary (a JIT buffer,
+        // a shared object, the vDSO), or a new version of a start PC already
+        // seen with other bytes (self-modifying code -- the image holds at most
+        // the original). The consumer compares them with its image and decodes
+        // from these bytes, by block ID, only where they differ.
         self.bbt_ids.insert((start_pc, hash), id);
-        self.bbt_start_pcs.insert(start_pc);
+        let ship_code = !self.bbt_start_pcs.insert(start_pc) || !self.in_main_code(start_pc);
+        // Code from anonymous memory is also dumped to `<workdir>/jit/` as a
+        // perf jitdump, the vDSO dump's twin: a consumer that meets such a block
+        // without dictionary bytes (or a human with `perf`/`objdump`) can still
+        // read it.
+        if ship_code
+            && !self.in_main_code(start_pc)
+            && !self.in_vdso(start_pc)
+            && self.is_anonymous_host(instructions[0].haddr())
+        {
+            self.dump_jit_code(id, start_pc);
+        }
         {
             let mut log = self.bbt_dict_log.lock().unwrap();
-            encode_block_desc(&mut log, id, start_pc, &insn_sizes);
+            let code = ship_code.then_some(&self.bbt_hash_buf[..]);
+            encode_block_desc_with_code(&mut log, id, start_pc, &insn_sizes, code);
         }
         id
+    }
+
+    /// Whether `pc` lies in the vDSO, which has its own dump.
+    fn in_vdso(&self, pc: u64) -> bool {
+        self.meminfo
+            .as_ref()
+            .is_some_and(|m| m.vdso_addr <= pc && pc < m.vdso_addr + m.vdso_size)
+    }
+
+    /// Whether host address `haddr` lies in an anonymous mapping (no backing
+    /// file). `false` when it cannot be told, so nothing is dumped by mistake.
+    fn is_anonymous_host(&mut self, haddr: u64) -> bool {
+        let find = |maps: &[(u64, u64, bool)]| {
+            maps.iter()
+                .find(|&&(lo, hi, _)| lo <= haddr && haddr < hi)
+                .map(|m| m.2)
+        };
+        if let Some(anon) = find(&self.host_maps) {
+            return anon;
+        }
+        self.host_maps = std::fs::read_to_string("/proc/self/maps")
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| {
+                        let mut f = line.split_whitespace();
+                        let (lo, hi) = f.next()?.split_once('-')?;
+                        let path = f.nth(4).unwrap_or("");
+                        // `[heap]`/`[stack]` are anonymous too; a real file is
+                        // an absolute path.
+                        Some((
+                            u64::from_str_radix(lo, 16).ok()?,
+                            u64::from_str_radix(hi, 16).ok()?,
+                            !path.starts_with('/'),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        find(&self.host_maps).unwrap_or(false)
+    }
+
+    /// Write block `id` (whose bytes are in `bbt_hash_buf`) to
+    /// `<workdir>/jit/jit_0x<start>_0x<end>_<id>.jitdump`.
+    fn dump_jit_code(&self, id: u32, start_pc: u64) {
+        use turbo_tracer_shared::jitdump::{write_jitdump, JitCode};
+        let code = JitCode {
+            addr: start_pc,
+            index: u64::from(id),
+            name: format!("jit_{start_pc:#x}_{id}"),
+            code: self.bbt_hash_buf.clone(),
+        };
+        let pid = std::process::id();
+        match write_jitdump(&self.workdir, &code, pid, pid) {
+            Ok(path) => log::debug!("jitdump: block {id} -> {}", path.display()),
+            Err(e) => log::warn!("jitdump: writing block {id} at {start_pc:#x} failed: {e}"),
+        }
+    }
+
+    /// Whether `pc` lies in the main binary's code range, as QEMU reported it.
+    /// `false` before that is known, so early blocks ship their bytes.
+    fn in_main_code(&self, pc: u64) -> bool {
+        self.meminfo
+            .as_ref()
+            .is_some_and(|m| m.start_code <= pc && pc < m.end_code)
     }
 
     fn get_plugin_u64(

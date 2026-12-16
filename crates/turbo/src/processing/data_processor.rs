@@ -61,6 +61,11 @@ pub struct BbtDict {
     /// it as carrying one `MASK` record per execution (the dictionary's
     /// `BBT_DESC_MASK_SLOT`).
     mask_arena: Vec<bool>,
+    /// Per block, indexed by dictionary ID: the raw instruction bytes the
+    /// producer shipped with the entry (`BBT_DESC_HAS_CODE`), for code the
+    /// program image may not hold -- JIT buffers, rewritten code. `None` for
+    /// the overwhelming majority.
+    code: Vec<Option<Box<[u8]>>>,
 }
 
 /// One block's slice of [`BbtDict::pc_arena`]. `u32`/`u16` rather than `usize`
@@ -81,7 +86,14 @@ impl BbtDict {
             pc_arena: Vec::new(),
             blocks: Vec::new(),
             mask_arena: Vec::new(),
+            code: Vec::new(),
         }
+    }
+
+    /// The raw instruction bytes shipped with block `id`'s entry, if any.
+    #[inline(always)]
+    fn code(&self, id: u32) -> Option<&[u8]> {
+        self.code.get(id as usize)?.as_deref()
     }
 
     /// Block `id`'s per-instruction `MASK` flags (same length as its PCs) and
@@ -152,11 +164,23 @@ impl BbtDict {
             self.mask_arena.push(slot);
             mask_slots += u16::from(slot);
         }
+        if let Some(code) = &desc.code {
+            let want: usize = desc.insn_sizes.iter().map(|&s| usize::from(s)).sum();
+            if code.len() != want {
+                return Err(RerfError::trace_decoding_failed(format!(
+                    "BBT dictionary entry {} carries {} code byte(s), but its \
+                     instruction sizes sum to {want}",
+                    desc.id,
+                    code.len()
+                )));
+            }
+        }
         self.blocks.push(BlockSpan {
             off,
             len,
             mask_slots,
         });
+        self.code.push(desc.code.as_deref().map(Box::from));
         Ok(())
     }
 }
@@ -228,6 +252,11 @@ pub struct BbtBlock<'a> {
     pub mask_slots: &'a [bool],
     /// How many of [`BbtBlock::mask_slots`] are set (0 for most blocks).
     pub mask_slot_count: u16,
+    /// The block's raw instruction bytes, when the producer shipped them with
+    /// its dictionary entry (JIT or rewritten code; see `BBT_DESC_HAS_CODE`).
+    /// A consumer that cannot find these exact bytes in the program image
+    /// must decode the block from them, keyed by [`BbtBlock::id`].
+    pub code: Option<&'a [u8]>,
 }
 
 /// The `MASK` records following one `BLOCK` record, as raw record bytes.
@@ -562,6 +591,7 @@ impl<'a> Iterator for BbtBatch<'a> {
             masks,
             mask_slots,
             mask_slot_count,
+            code: self.dict.code(id),
         }))
     }
 }
@@ -727,6 +757,7 @@ mod bbt_tests {
                 start_pc,
                 insn_sizes: sizes.iter().map(|b| b & !flag).collect(),
                 mask_slots: sizes.iter().map(|b| b & flag != 0).collect(),
+                code: None,
             })
             .expect("entry must intern");
         }
@@ -758,6 +789,7 @@ mod bbt_tests {
                 start_pc: 0x1000,
                 insn_sizes: vec![4],
                 mask_slots: vec![],
+                code: None,
             })
             .expect_err("a gap must be rejected");
         assert!(format!("{err}").contains("out of order"), "{err}");
@@ -772,6 +804,7 @@ mod bbt_tests {
                 start_pc: 0x1000,
                 insn_sizes: vec![],
                 mask_slots: vec![],
+                code: None,
             })
             .is_err());
     }

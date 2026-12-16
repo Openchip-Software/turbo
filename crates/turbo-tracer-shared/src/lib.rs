@@ -4,6 +4,7 @@
 
 pub mod bbt;
 pub mod inspector;
+pub mod jitdump;
 pub mod metadata;
 pub mod record_log;
 pub mod region_marker;
