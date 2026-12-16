@@ -2117,6 +2117,21 @@ mod roi_execution_memory_tests {
     }
 }
 
+/// Address of `name` in `vmask_carry_merge.riscv`, read from its symbol
+/// table: the link address depends on the toolchain that built it.
+#[cfg(test)]
+fn carry_merge_symbol(name: &str) -> u64 {
+    use object::{Object, ObjectSymbol};
+    let path =
+        crate::workspace_root().join("test_bins/asm_validation/bins/vmask_carry_merge.riscv");
+    let data = std::fs::read(&path).expect("read vmask_carry_merge.riscv");
+    let file = object::File::parse(&*data).expect("parse vmask_carry_merge.riscv");
+    file.symbols()
+        .find(|s| s.name() == Ok(name))
+        .unwrap_or_else(|| panic!("no symbol {name} in {}", path.display()))
+        .address()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2168,8 +2183,13 @@ mod tests {
     /// given mask-slot flags on the latter.
     fn dict(flags: [bool; 3]) -> Vec<u8> {
         let mut d = Vec::new();
-        encode_block_desc(&mut d, 0, 0x1010c, &[4, 4]);
-        encode_block_desc(&mut d, 1, 0x10130, &flags.map(|f| desc_size_byte(4, f)));
+        encode_block_desc(&mut d, 0, carry_merge_symbol("_start"), &[4, 4]);
+        encode_block_desc(
+            &mut d,
+            1,
+            carry_merge_symbol("masked_ops"),
+            &flags.map(|f| desc_size_byte(4, f)),
+        );
         d
     }
 
@@ -2243,8 +2263,6 @@ mod shipped_code_tests {
 
     /// An anonymous-`mmap` address, far from the test binary's text.
     const JIT_PC: u64 = 0x7fff_0000;
-    /// `_start` of `vmask_carry_merge.riscv`: `li t0, 8; vsetvli zero, t0, e64, m1, ta, mu`.
-    const START_PC: u64 = 0x1010c;
     const ADD_T0_T0_A0: u32 = 0x00a2_82b3;
     const SUB_T0_T0_A0: u32 = 0x40a2_82b3;
     const ADDI_A0_A0_M1: u32 = 0xfff5_0513;
@@ -2329,11 +2347,13 @@ mod shipped_code_tests {
     /// count under the function whose symbol covers the PC.
     #[test]
     fn shipped_bytes_are_used_only_where_the_image_differs() {
+        // `_start` of `vmask_carry_merge.riscv`: `li t0, 8; vsetvli zero, t0, e64, m1, ta, mu`.
+        let start_pc = carry_merge_symbol("_start");
         let mut d = Vec::new();
         let same = words(&[LI_T0_8, VSETVLI]);
         let rewritten = words(&[ORI_T0_ZERO_8, VSETVLI]);
-        encode_block_desc_with_code(&mut d, 0, START_PC, &[4, 4], Some(&same));
-        encode_block_desc_with_code(&mut d, 1, START_PC, &[4, 4], Some(&rewritten));
+        encode_block_desc_with_code(&mut d, 0, start_pc, &[4, 4], Some(&same));
+        encode_block_desc_with_code(&mut d, 1, start_pc, &[4, 4], Some(&rewritten));
         let got = enrich(
             &d,
             &[
