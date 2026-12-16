@@ -2194,6 +2194,8 @@ impl TurboTracePlugin {
         let Some(n) = self.jit_namer.as_ref() else {
             return;
         };
+        // JIT_DUMP_DIR is a constant under our own workdir.
+        // nosemgrep: tmp.global-rules.rules.input-validation-path-traversal-2
         let dir = self
             .workdir
             .join(turbo_tracer_shared::jitdump::JIT_DUMP_DIR);
@@ -2206,8 +2208,10 @@ impl TurboTracePlugin {
             let Some(file) = src.file_name() else {
                 continue;
             };
+            // `file` is a single file_name() component; copy_no_follow refuses symlinks.
+            // nosemgrep: tmp.global-rules.rules.input-validation-path-traversal-2
             let dst = dir.join(file);
-            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&src, &dst)) {
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| copy_no_follow(&src, &dst)) {
                 log::warn!("jit: copying {} failed: {e}", src.display());
             } else {
                 println!("JIT names: kept {} as {}", src.display(), dst.display());
@@ -3217,3 +3221,25 @@ impl HasCallbacks for TurboTracePlugin {
 }
 
 register!(TurboTracePlugin::default());
+
+/// Copy `src` to `dst` without following a symlink at either end.
+///
+/// `src` is a guest-named path in `/tmp` (or `~/.debug`): a symlink there would
+/// make us copy whatever it points at, so only a regular file is read. `dst`
+/// is replaced and created with `create_new` (`O_EXCL`), which never follows a
+/// symlink, so nothing planted in `jit/` can redirect the write outside it.
+fn copy_no_follow(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    if !std::fs::symlink_metadata(src)?.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    match std::fs::remove_file(dst) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut from = std::fs::File::open(src)?;
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    std::io::copy(&mut from, &mut to)
+}
