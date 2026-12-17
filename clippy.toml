@@ -1,0 +1,16 @@
+# qemu-rs registers callbacks with an `FnMut` bound, but QEMU runs one callback
+# on every vCPU thread at once, so a closure that mutates its captures races.
+# turbo-tracer registers execution callbacks through `exec_cb::RegisterExec`,
+# which requires `Fn`; these direct calls are allowed only inside that module.
+disallowed-methods = [
+    { path = "qemu_plugin::TranslationBlock::register_execute_callback", reason = "use exec_cb::RegisterExec::on_exec (requires Fn)" },
+    { path = "qemu_plugin::TranslationBlock::register_execute_callback_flags", reason = "use exec_cb::RegisterExec::on_exec_flags (requires Fn)" },
+    { path = "qemu_plugin::TranslationBlock::register_conditional_execute_callback", reason = "FnMut callback; add an Fn wrapper to exec_cb first" },
+    { path = "qemu_plugin::TranslationBlock::register_conditional_execute_callback_flags", reason = "FnMut callback; add an Fn wrapper to exec_cb first" },
+    { path = "qemu_plugin::Instruction::register_execute_callback", reason = "use exec_cb::RegisterExec::on_exec (requires Fn)" },
+    { path = "qemu_plugin::Instruction::register_execute_callback_flags", reason = "use exec_cb::RegisterExec::on_exec_flags (requires Fn)" },
+    { path = "qemu_plugin::Instruction::register_conditional_execute_callback", reason = "FnMut callback; add an Fn wrapper to exec_cb first" },
+    { path = "qemu_plugin::Instruction::register_conditional_execute_callback_flags", reason = "FnMut callback; add an Fn wrapper to exec_cb first" },
+    { path = "qemu_plugin::Instruction::register_memory_access_callback", reason = "FnMut callback; add an Fn wrapper to exec_cb first" },
+    { path = "qemu_plugin::Instruction::register_memory_access_callback_flags", reason = "FnMut callback; add an Fn wrapper to exec_cb first" },
+]
