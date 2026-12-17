@@ -69,6 +69,11 @@
 //! need mutex protection -- we use `VCPUArray<T>` backed by `UnsafeCell` for zero-cost
 //! indexed access instead of `Mutex<HashMap<VCPUIndex, T>>`.
 
+// Execution callbacks must go through `exec_cb::RegisterExec`, which requires
+// `Fn`; see that module and `clippy.toml`.
+#![deny(clippy::disallowed_methods)]
+
+use crate::exec_cb::RegisterExec;
 use qemu_plugin::{
     register, HasCallbacks, PluginId, Register, Result, TranslationBlock, VCPUIndex,
 };
@@ -95,6 +100,7 @@ use qemu_plugin::{PluginU64, Scoreboard};
 mod trace_encoder;
 use trace_encoder::*;
 
+mod exec_cb;
 mod map_generation;
 mod syscall_watch;
 use syscall_watch::SyscallWatch;
@@ -2554,7 +2560,7 @@ impl HasCallbacks for TurboTracePlugin {
         if self.ff_succ_pcs.contains(&tb_pc) {
             let encoders_ff = self.trace_encoders.clone();
             let per_vcpu_data_ff = self.per_vcpu_data.clone();
-            tb.register_execute_callback_flags(
+            tb.on_exec_flags(
                 move |vcpu_idx| {
                     let ff_pc = Self::sb_get(ff_pending, vcpu_idx);
                     if ff_pc == 0 {
@@ -2606,7 +2612,7 @@ impl HasCallbacks for TurboTracePlugin {
         let encoders_tb = self.trace_encoders.clone();
 
         let word = bbt_block(self.intern_block(tb_pc, &instructions));
-        tb.register_execute_callback_flags(
+        tb.on_exec_flags(
             move |vcpu_idx| {
                 // SAFETY: QEMU guarantees vcpu_idx callbacks run only on that
                 // vCPU's thread.
@@ -2694,7 +2700,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // callback exists only to put the constant into the stream
                     // (and to keep the shadow current for the `x0`/`x0` form).
                     VlPlan::Const(vl) => {
-                        insn.register_execute_callback(move |vcpu_idx| {
+                        insn.on_exec(move |vcpu_idx| {
                             emit_computed_vl(
                                 &encoders_vs,
                                 shadow,
@@ -2710,7 +2716,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // this form *preserves* `vl` whenever `vlmax` still allows
                     // it, so the read is usually a no-op.
                     VlPlan::Shadow { vlmax } => {
-                        insn.register_execute_callback(move |vcpu_idx| {
+                        insn.on_exec(move |vcpu_idx| {
                             let avl = Self::sb_get(shadow.vl, vcpu_idx);
                             emit_computed_vl(
                                 &encoders_vs,
@@ -2727,7 +2733,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // computed at translate time.
                     VlPlan::Reg { rs1, vlmax } => {
                         let per_vcpu_data_vs = per_vcpu_data_loop.clone();
-                        insn.register_execute_callback_flags(
+                        insn.on_exec_flags(
                             move |vcpu_idx| {
                                 // SAFETY: QEMU guarantees vcpu_idx callbacks run
                                 // only on that vCPU's thread.
@@ -2765,7 +2771,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // a measured workload; implemented so the form is never silently wrong.
                     VlPlan::DynVtype { rs1, rs2, rd } => {
                         let per_vcpu_data_vs = per_vcpu_data_loop.clone();
-                        insn.register_execute_callback_flags(
+                        insn.on_exec_flags(
                             move |vcpu_idx| {
                                 // SAFETY: as above.
                                 let Some(data) = (unsafe { per_vcpu_data_vs.get_mut(vcpu_idx) })
@@ -2842,7 +2848,7 @@ impl HasCallbacks for TurboTracePlugin {
                 let encoders_mask = encoders_loop.clone();
                 let per_vcpu_data_mask = per_vcpu_data_loop.clone();
                 let mask_pc = ipc;
-                insn.register_execute_callback_flags(
+                insn.on_exec_flags(
                     move |vcpu_idx| {
                         emit_mask_off(
                             &encoders_mask,
@@ -2880,7 +2886,7 @@ impl HasCallbacks for TurboTracePlugin {
                 let succ_pc = ipc + insn.size() as u64;
                 self.note_ff_successor(ipc, succ_pc);
                 VLEFF_SITES.fetch_add(1, Ordering::Relaxed);
-                insn.register_execute_callback_flags(
+                insn.on_exec_flags(
                     move |vcpu_idx| {
                         VLEFF_EXECS.fetch_add(1, Ordering::Relaxed);
                         if Self::sb_get(ff_pending, vcpu_idx) != 0 {
@@ -2905,7 +2911,7 @@ impl HasCallbacks for TurboTracePlugin {
                     MemGroupKind::Base => {
                         let rs1 = op.rs1;
                         let mask_off = mask_site == MaskSite::MemCapture;
-                        insn.register_execute_callback_flags(
+                        insn.on_exec_flags(
                             move |vcpu_idx| {
                                 // An op that accesses nothing leaves `x[rs1]` free
                                 // to hold anything: send the empty group instead.
@@ -2941,7 +2947,7 @@ impl HasCallbacks for TurboTracePlugin {
                     MemGroupKind::BaseStride => {
                         let (rs1, rs2) = (op.rs1, op.rs2);
                         let mask_off = mask_site == MaskSite::MemCapture;
-                        insn.register_execute_callback_flags(
+                        insn.on_exec_flags(
                             move |vcpu_idx| {
                                 let (nothing, inactive) = accesses_nothing(
                                     &per_vcpu_data_mem,
@@ -2975,7 +2981,7 @@ impl HasCallbacks for TurboTracePlugin {
                     // resulting line set is emitted.
                     MemGroupKind::Lines => {
                         let mask_off = mask_site == MaskSite::MemCapture;
-                        insn.register_execute_callback_flags(
+                        insn.on_exec_flags(
                             move |vcpu_idx| {
                                 // SAFETY: as above.
                                 let Some(data) = (unsafe { per_vcpu_data_mem.get_mut(vcpu_idx) })
@@ -3085,7 +3091,7 @@ impl HasCallbacks for TurboTracePlugin {
                 let per_vcpu_data_roi = per_vcpu_data_loop.clone();
                 let roi_pc = ipc;
 
-                insn.register_execute_callback_flags(
+                insn.on_exec_flags(
                     move |vcpu_idx| {
                         let rs1_val = unsafe { per_vcpu_data_roi.get_mut(vcpu_idx) }
                             .and_then(|data| data.read_gp_reg(rs1_idx))

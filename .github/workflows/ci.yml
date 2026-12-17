@@ -30,3 +30,7 @@ jobs:
       # Normal Rust builds
       - run: cargo build --verbose
       - run: cargo build -p turbo-tracer --verbose
+
+      # turbo-tracer denies clippy::disallowed_methods, so this fails if an
+      # execution callback is registered without the Fn-only exec_cb wrapper.
+      - run: cargo clippy -p turbo-tracer
