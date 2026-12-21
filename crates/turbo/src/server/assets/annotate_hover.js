@@ -37,12 +37,42 @@
           "<span>VL</span><b>"+esc(vl||"")+"</b>"+
           "<span>exec</span><b>"+esc(tr.getAttribute("data-vexec")||"")+"</b>"+
           "<span>elems</span><b>"+esc(tr.getAttribute("data-velems")||"")+"</b>"+
+          maskRows(tr)+
           cacheRows(tr)+
         "</div>"
       : "";
 
     // nosemgrep: insecure-document-method -- every interpolation goes through esc(); hist is our own DOM node
-    body.innerHTML = "<div class=\"vhover-ins\">"+esc(ins)+"</div>"+grid+cacheBars(tr)+histHtml;
+    body.innerHTML = "<div class=\"vhover-ins\">"+esc(ins)+"</div>"+grid+maskBar(tr)+cacheBars(tr)+histHtml;
+  }
+  // Lanes v0.t turned off, present only on ops where at least one was:
+  // elems counts every lane up to vl, so active = elems - masked.
+  function maskRows(tr){
+    if(!tr.hasAttribute("data-vinact")) return "";
+    var e=+tr.getAttribute("data-velems")||0, m=+tr.getAttribute("data-vinact")||0;
+    var a=Math.max(0,e-m);
+    var pct=e>0 ? (100*a/e).toFixed(1)+"%" : "—";
+    return "<span>masked off</span><b>"+esc(String(m))+"</b>"+
+           "<span>active</span><b>"+esc(a+" ("+pct+")")+"</b>";
+  }
+  // The same split as one bar laid out like the cache bars: green for the lanes
+  // that ran, red/grey stripes for the lanes v0.t turned off.
+  function maskBar(tr){
+    if(!tr.hasAttribute("data-vinact")) return "";
+    var e=+tr.getAttribute("data-velems")||0, m=+tr.getAttribute("data-vinact")||0;
+    if(e<=0) return "";
+    var a=Math.max(0,e-m), pa=100*a/e;
+    return "<div class=\"vhover-sub\">v0.t mask &middot; "+e.toLocaleString("en-US")+" elems</div>"+
+      "<div class=\"cbar\"><div class=\"cbar-row\">"+
+        "<span class=\"cbar-lbl\">v0</span>"+
+        "<span class=\"cbar-track vmask-track\">"+
+          "<i class=\"cbar-hit\" style=\"width:"+pa.toFixed(3)+"%\"></i>"+
+          "<i class=\"vmask-off\" style=\"width:"+(100-pa).toFixed(3)+"%\"></i>"+
+        "</span>"+
+        "<span class=\"cbar-rate\">"+pa.toFixed(1)+"%</span>"+
+      "</div>"+
+      "<div class=\"cbar-key\"><i class=\"cbar-hit\"></i>active<i class=\"vmask-off\"></i>masked off</div>"+
+      "</div>";
   }
   // Modelled cache behaviour, present only on instructions that touched memory
   // in a run processed with --cache-sim. Vector data-side only: no scalar

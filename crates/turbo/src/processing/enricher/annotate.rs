@@ -726,7 +726,49 @@ fn vector_hist_html(rec: &PcRecord) -> String {
     let suffix = lmul_suffix(rec.lmul);
     let lmul_txt = rec.lmul.map(|l| format!("{l:?}")).unwrap_or_default();
 
-    let mut html = String::from("<div class=\"vhist\">");
+    // The cell shows one line in the same shape as the mask badge (a 48px bar,
+    // then a short label); the full histogram follows, hidden in the cell by
+    // CSS, for the hover panel to copy. The bar is split by how often each VL
+    // was set, deepest opacity for the largest VL.
+    let total: u64 = bins.iter().map(|&(_, c)| c).sum::<u64>().max(1);
+    let n = bins.len();
+    let vl_txt = match (bins.first(), bins.last()) {
+        (Some(&(lo, _)), Some(&(hi, _))) if lo != hi => format!("VL {lo}\u{2013}{hi}"),
+        (Some(&(vl, _)), _) => format!("VL {vl}"),
+        _ => String::new(),
+    };
+    let tip: Vec<String> = bins
+        .iter()
+        .map(|&(vl, c)| format!("VL {vl} \u{d7}{c}"))
+        .collect();
+    let mut html = String::new();
+    // nosemgrep: error-handling-ignored-critical-result -- fmt::Write on a String is infallible
+    let _ = write!(
+        html,
+        "<span class=\"vcell\" title=\"{} {} &middot; {} elems: {}\"><span class=\"vcell-bar\">",
+        sew_label(rec.sew),
+        esc(&lmul_txt),
+        elems,
+        tip.join(", ")
+    );
+    for (i, &(_, c)) in bins.iter().enumerate() {
+        let op = 0.35 + 0.65 * (i + 1) as f64 / n as f64;
+        // nosemgrep: error-handling-ignored-critical-result -- fmt::Write on a String is infallible
+        let _ = write!(
+            html,
+            "<span class=\"vbar vbar-{suffix}\" style=\"width:{:.3}%;opacity:{op:.2}\"></span>",
+            c as f64 * 100.0 / total as f64
+        );
+    }
+    // nosemgrep: error-handling-ignored-critical-result -- fmt::Write on a String is infallible
+    let _ = write!(
+        html,
+        "</span><span class=\"vcell-txt\">{} {} &middot; {}</span></span>",
+        sew_label(rec.sew),
+        esc(&lmul_txt.to_lowercase()),
+        vl_txt
+    );
+    html.push_str("<div class=\"vhist\">");
     // nosemgrep: error-handling-ignored-critical-result -- fmt::Write on a String is infallible
     let _ = write!(
         html,
@@ -937,12 +979,49 @@ fn class_cell(class_bits: u8, branch: Option<(u64, isize)>) -> String {
 /// Registering here rather than editing the row `format!` keeps the argument
 /// list and the `<td>` count in correspondence: those are positional, so an
 /// added cell that misses one of them shifts every following column.
-const VEC_CELL_EXTRAS: &[fn(&PcRecord) -> String] = &[];
+const VEC_CELL_EXTRAS: &[fn(&PcRecord) -> String] = &[mask_badge_html];
 
 /// Stylesheet fragments appended to [`css`] when `annotate.css` is emitted, one
 /// per optional row annotation. Kept beside the code that generates the markup
 /// it styles, so a fragment cannot outlive its renderer unnoticed.
-pub(super) const EXTRA_CSS: &[&str] = &[];
+pub(super) const EXTRA_CSS: &[&str] = &[MASK_CSS];
+
+/// Styles for [`mask_badge_html`]: a track whose green part is the share of
+/// elements that executed and whose hatched remainder is what `v0.t` masked off.
+///
+/// Both bars carry a half-pixel grey outline, inset so it does not change their
+/// size. Outline paints above the green fill, so the 100% end stays visible
+/// even when the thin stripes are all that would otherwise mark it.
+const MASK_CSS: &str = "\
+.vmask-bar,.vmask-off{background:repeating-linear-gradient(45deg,var(--red) 0 1px,transparent 1px 4px)}\
+.vmask-bar,.vmask-track{outline:.5px solid var(--dim);outline-offset:-.5px}\
+.vmask-on{background:var(--green);height:100%}\n";
+
+/// Share of `vector_elems` that ran, in percent, or `None` when nothing was
+/// masked off (unmasked op, or a trace without mask capture).
+fn active_pct(r: &PcRecord) -> Option<f64> {
+    if r.vector_elems_inactive == 0 || r.vector_elems == 0 {
+        return None;
+    }
+    let active = r.vector_elems.saturating_sub(r.vector_elems_inactive);
+    Some(active as f64 * 100.0 / r.vector_elems as f64)
+}
+
+/// The `vec`-cell badge for a masked vector op: an active/inactive bar plus the
+/// active percentage, with the raw counts in the tooltip. Empty for any op
+/// `v0.t` never turned a lane off, so unmasked rows render as before.
+fn mask_badge_html(r: &PcRecord) -> String {
+    let Some(pct) = active_pct(r) else {
+        return String::new();
+    };
+    let active = r.vector_elems.saturating_sub(r.vector_elems_inactive);
+    format!(
+        "<span class=\"vcell vmask\" title=\"v0.t masked: {} of {} elems active, {} masked off\">\
+         <span class=\"vcell-bar vmask-bar\"><span class=\"vmask-on\" style=\"width:{:.0}%\"></span></span>\
+         <span class=\"vcell-txt\">{:.0}% active</span></span>",
+        active, r.vector_elems, r.vector_elems_inactive, pct, pct
+    )
+}
 
 /// The stylesheet as actually emitted: the base [`css`] plus every registered
 /// [`EXTRA_CSS`] fragment. One definition, so tests cannot check a sheet the
@@ -1155,7 +1234,7 @@ fn render_function(f: &AnnotatedFunction) -> String {
     let _ = write!(
         body,
         "<p><a href=\"annotate_index.html\">&larr; all functions</a></p><h1>{}</h1>\
-         <p class=\"summary\">{} instructions executed</p>\
+         <p class=\"summary\">{} instructions executed{}</p>\
          <div class=\"toolbar\"><button id=\"toggle-src\" type=\"button\" title=\"Toggle source (s)\">Hide source</button></div>\
          <div class=\"hover-stack\">\
            <div id=\"vhover\" class=\"vhover-panel\">\
@@ -1164,7 +1243,8 @@ fn render_function(f: &AnnotatedFunction) -> String {
            </div>\
          </div>",
         esc(&f.name),
-        f.total_instructions
+        f.total_instructions,
+        mask_summary(f),
     );
 
     // One table for the whole function. Splitting per source file would print a
@@ -1227,6 +1307,29 @@ fn render_function(f: &AnnotatedFunction) -> String {
     body.push_str("<script src=\"annotate.js\"></script>");
     body.push_str("</body></html>");
     body
+}
+
+/// The function-level mask total for the page summary line, e.g.
+/// ` · vector elems 1200 (300 masked off, 75.0% active)`. Empty when no op in
+/// the function had a lane masked off.
+fn mask_summary(f: &AnnotatedFunction) -> String {
+    let (elems, inact) = f
+        .files
+        .iter()
+        .flat_map(|file| file.rows.iter().map(|row| &row.rec))
+        .chain(f.orphan.iter())
+        .fold((0u64, 0u64), |(e, i), r| {
+            (e + r.vector_elems, i + r.vector_elems_inactive)
+        });
+    if inact == 0 || elems == 0 {
+        return String::new();
+    }
+    format!(
+        " &middot; vector elems {} ({} masked off, {:.1}% active)",
+        elems,
+        inact,
+        elems.saturating_sub(inact) as f64 * 100.0 / elems as f64
+    )
 }
 
 fn render_index(funcs: &[AnnotatedFunction], has_hotspots: bool) -> String {
@@ -1296,6 +1399,36 @@ mod tests {
                  stylesheet: {frag:?}"
             );
         }
+    }
+
+    /// A masked op gets the badge with its active share and raw counts; an
+    /// unmasked one gets nothing, and the badge's classes are styled.
+    #[test]
+    fn mask_badge_only_on_masked_ops() {
+        let mut r = rec(0x10, None);
+        r.class = super::super::pc_profile::class::VECTOR;
+        r.vector_elems = 400;
+        assert_eq!(mask_badge_html(&r), "");
+        r.vector_elems_inactive = 100;
+        let html = mask_badge_html(&r);
+        assert!(html.contains("75% active"), "{html}");
+        assert!(
+            html.contains("300 of 400 elems active, 100 masked off"),
+            "{html}"
+        );
+        assert!(html.contains("width:75%"), "{html}");
+        let css = emitted_stylesheet();
+        for c in [
+            ".vcell ",
+            ".vcell-bar ",
+            ".vcell-txt ",
+            ".vmask-bar,",
+            ".vmask-on{",
+            ".vmask-off{",
+        ] {
+            assert!(css.contains(c), "missing rule {c}");
+        }
+        assert!(vec_data_attrs(&r).contains("data-vinact=\"100\""));
     }
 
     fn rec(pc: u64, target: Option<u64>) -> PcRecord {

@@ -59,7 +59,15 @@ tr.asm td.ln:hover, tr.src td.ln:hover { color:var(--accent); opacity:1; }
 .tag-branch { color:var(--orange); font-weight:600; }
 .summary { color:var(--dim); margin-bottom:1rem; }
 /* Per-instruction VL histogram (vec column). */
-.vec { white-space:normal; }
+.vec { white-space:nowrap; }
+/* One-line vec-cell badge shared by the vsetvl summary and the mask badge, so
+   their bars start at the same x and have the same size. */
+.vcell { display:inline-flex; align-items:center; gap:6px; line-height:1; vertical-align:middle; }
+.vcell-bar { display:inline-flex; width:48px; height:8px; border-radius:1px; overflow:hidden; flex:none; }
+.vcell-bar .vbar { height:100%; border-radius:0; }
+.vcell-txt { color:var(--dim); font-size:.85em; }
+/* The full histogram is carried in the cell only for the hover panel to copy. */
+td.vec > .vhist { display:none; }
 .vhist-head { color:var(--dim); font-size:10px; margin-bottom:1px; }
 .vbin { display:flex; align-items:center; gap:6px; line-height:1.4; }
 .vbin-label { color:var(--accent); min-width:42px; text-align:right; }
@@ -101,7 +109,7 @@ tr.asm td.ln:hover, tr.src td.ln:hover { color:var(--accent); opacity:1; }
 .cbar-row { display:flex; align-items:center; gap:7px; line-height:1; }
 .cbar-lbl { color:var(--dim); font-size:10px; min-width:14px; }
 .cbar-track { flex:1; min-width:90px; display:flex; height:7px;
-  border-radius:2px; overflow:hidden;
+  border-radius:1px; overflow:hidden;
   background:color-mix(in srgb, var(--dim) 22%, transparent); }
 .cbar-hit { background:var(--green); }
 .cbar-miss { background:var(--red); }
