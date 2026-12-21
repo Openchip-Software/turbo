@@ -54,8 +54,12 @@ THREAD_SRCS := \
 # All source files
 ALL_SRCS := $(VECTOR_ARITH_SRCS) $(MEMORY_SRCS) $(MIXED_SRCS) $(THREAD_SRCS)
 
+# C demos built against libc with the GNU cross compiler, not -nostdlib asm.
+GCC := riscv64-linux-gnu-gcc
+C_DEMO_SRCS := mixed/vmask_density
+
 # Generate target names (just the basename for output)
-ALL_TARGETS := $(foreach src,$(ALL_SRCS),$(OUTPUT_DIR)/$(notdir $(src)).riscv)
+ALL_TARGETS := $(foreach src,$(ALL_SRCS) $(C_DEMO_SRCS),$(OUTPUT_DIR)/$(notdir $(src)).riscv)
 
 # Default target
 all: $(OUTPUT_DIR) $(ALL_TARGETS)
@@ -152,6 +156,9 @@ $(OUTPUT_DIR)/vmask_segment_indexed.riscv: memory/vmask_segment_indexed.S | $(OU
 $(OUTPUT_DIR)/vzvbb_ops.riscv: vector_arithmetic/vzvbb_ops.S | $(OUTPUT_DIR)
 	$(CC) $(ARCH_ZVBB) $(CFLAGS) $< -o $@
 
+$(OUTPUT_DIR)/vmask_density.riscv: mixed/vmask_density.c | $(OUTPUT_DIR)
+	$(GCC) -O2 -g -march=rv64gcv -static $< -o $@
+
 # The whole $(OUTPUT_DIR) goes, not just $(ALL_TARGETS): it is entirely
 # generated, so this also sweeps binaries left by an older target list.
 clean:
@@ -194,5 +201,6 @@ help:
 	@echo "  Mixed/HPC:"
 	@echo "    - stream_triad: STREAM Triad benchmark"
 	@echo "    - daxpy: DAXPY (BLAS level 1)"
+	@echo "    - vmask_density: C demo, v0.t masks at ~50%/~6%/~75% active (annotate UI)"
 
 .PHONY: all clean help
