@@ -4,7 +4,7 @@ version = 1
 [[annotations]]
 SPDX-FileCopyrightText = "2026 Openchip & Software Technologies, S.L."
 SPDX-License-Identifier = "Apache-2.0"
-path = ["crates/turbo/**", "docs/**", "test_bins/**", ".asm-lsp.toml", ".cargo/*", ".gitignore", "Cargo.lock", "Cargo.toml", "Makefile.tests", "README.md", "third-party/initialize_dependency.sh", "CODE_OF_CONDUCT.md", "SECURITY.md", "CONTRIBUTING.md"]
+path = ["crates/turbo/**", "docs/**", "test_bins/**", ".asm-lsp.toml", ".cargo/*", ".gitignore", "Cargo.lock", "Cargo.toml", "Makefile.tests", "README.md", "third-party/initialize_dependency.sh", "third-party/riscv-isa-ime.patch", "CODE_OF_CONDUCT.md", "SECURITY.md", "CONTRIBUTING.md"]
 
 # TURBO-tracer links QEMU-rs, and QEMU headers, so GPLv2+
 [[annotations]]

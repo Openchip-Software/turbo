@@ -10,6 +10,7 @@
 # third-party/initialize_dependency.sh, not committed. The script itself is.
 third-party/*
 !third-party/initialize_dependency.sh
+!third-party/riscv-isa-ime.patch
 
 # Ignore .riscv (binaries) and .txt (output files) in tests
 test_bins/*/*.txt

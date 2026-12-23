@@ -374,7 +374,7 @@ impl MemReplay {
                 let segments = op
                     .segments(base, stride, vl, self.sew_bits, self.vlenb)
                     .expect(
-                        "only an indexed op has no derivable footprint, and it is a Lines group",
+                        "only indexed and tile ops have no derivable footprint, and they are Lines groups",
                     );
                 let fp = match segments.shape() {
                     SegmentShape::Contiguous { addr, len } => Footprint::Range { addr, len },

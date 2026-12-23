@@ -94,6 +94,10 @@ pub enum VecMemMode {
     /// `vluxei*`/`vloxei*`/`vsuxei*`/`vsoxei*`: one segment per element, at
     /// `base + v[vs2][i]`.
     Indexed,
+    /// `vmtl`/`vmts`, or `vmttl`/`vmtts` when `transposing`: a 2D tile (see
+    /// [`crate::ime`]). Its shape comes from the runtime `vtype`, so the tracer
+    /// expands its footprint into lines, like an indexed op's.
+    Tile { transposing: bool },
 }
 
 /// A decoded vector load or store.
@@ -104,13 +108,16 @@ pub struct VecMemOp {
     pub mode: VecMemMode,
     /// Base address register.
     pub rs1: u8,
-    /// Stride register, for [`VecMemMode::Strided`] only.
+    /// Stride register, for [`VecMemMode::Strided`]; the leading dimension in
+    /// elements, for [`VecMemMode::Tile`].
     pub rs2: u8,
     /// Index vector register, for [`VecMemMode::Indexed`] only.
     pub vs2: u8,
     /// `NFIELDS`, i.e. the encoded `nf` plus one: fields per segment, or whole
     /// registers transferred. 1 for a non-segment op.
     pub nf: u8,
+    /// The lambda immediate of a [`VecMemMode::Tile`] op (0: use `vtype`'s).
+    pub lambda_imm: u8,
     /// The `width` field's element width in **bits**. For non-indexed ops this
     /// is the data EEW; for indexed ops it is the *index* EEW and the data
     /// width is `SEW` (V spec 7.6 — the mismatch
@@ -142,6 +149,7 @@ pub fn is_masked_compute_vec(insn: u32) -> bool {
         && (insn >> 12) & 0x7 != 0x7
         && (insn >> 25) & 1 == 0
         && !is_v0_operand_compute(insn)
+        && !crate::ime::is_mmacc(insn)
 }
 
 /// Where the tracer emits the BBT `MASK` record for an instruction, if at all.
@@ -173,7 +181,7 @@ pub enum MaskSite {
 pub fn mask_site(insn: u32, mem_capture: bool) -> MaskSite {
     let opcode = insn & 0x7f;
     if opcode == 0b000_0111 || opcode == 0b010_0111 {
-        if (insn >> 28) & 1 == 1 {
+        if (insn >> 28) & 1 == 1 && !crate::ime::is_tile_mem(insn) {
             return MaskSite::None;
         }
         return match VecMemOp::decode(insn) {
@@ -236,6 +244,23 @@ impl VecMemOp {
             _ => return None,
         };
 
+        if crate::ime::is_tile_mem(insn) {
+            let rs2 = ((insn >> 20) & 0x1f) as u8;
+            return Some(Self {
+                is_store,
+                mode: VecMemMode::Tile {
+                    transposing: (insn >> 26) & 1 == 1,
+                },
+                rs1: ((insn >> 15) & 0x1f) as u8,
+                rs2,
+                vs2: rs2,
+                nf: 1,
+                lambda_imm: (insn >> 29) as u8,
+                width_bits,
+                masked: (insn >> 25) & 1 == 0,
+            });
+        }
+
         let mew = (insn >> 28) & 1;
         assert!(
             mew == 0,
@@ -273,6 +298,7 @@ impl VecMemOp {
             rs2: field20,
             vs2: field20,
             nf,
+            lambda_imm: 0,
             width_bits,
             masked: vm == 0 && mode != VecMemMode::WholeRegister,
         })
@@ -317,7 +343,7 @@ impl VecMemOp {
         use crate::bbt::MemGroupKind;
         match self.mode {
             VecMemMode::Strided => MemGroupKind::BaseStride,
-            VecMemMode::Indexed => MemGroupKind::Lines,
+            VecMemMode::Indexed | VecMemMode::Tile { .. } => MemGroupKind::Lines,
             _ => MemGroupKind::Base,
         }
     }
@@ -327,7 +353,7 @@ impl VecMemOp {
     /// describes their indices instead.
     pub fn segment_bytes(&self, sew_bits: u16) -> u64 {
         let data_bits = match self.mode {
-            VecMemMode::Indexed => sew_bits,
+            VecMemMode::Indexed | VecMemMode::Tile { .. } => sew_bits,
             _ => self.width_bits,
         };
         u64::from(self.nf) * u64::from(data_bits) / 8
@@ -336,8 +362,8 @@ impl VecMemOp {
     /// The `(address, length)` byte runs this execution touched, for every mode
     /// whose footprint is derivable offline.
     ///
-    /// Returns `None` for [`VecMemMode::Indexed`], whose footprint is carried
-    /// explicitly as a line set instead — there is no analytic form, which is
+    /// Returns `None` for [`VecMemMode::Indexed`] and [`VecMemMode::Tile`],
+    /// whose footprint is carried explicitly as a line set instead — there is no analytic form, which is
     /// the whole reason that group kind exists.
     ///
     /// `vl` is the architectural vector length in force, `sew_bits` the `SEW`,
@@ -366,7 +392,7 @@ impl VecMemOp {
             VecMemMode::WholeRegister => (1, 0, u64::from(self.nf) * vlenb),
             VecMemMode::Mask => (1, 0, vl.div_ceil(8)),
             VecMemMode::Strided => (vl, stride, seg),
-            VecMemMode::Indexed => return None,
+            VecMemMode::Indexed | VecMemMode::Tile { .. } => return None,
         };
         Some(Segments {
             base,
@@ -625,8 +651,16 @@ mod tests {
             assert_eq!(mask_site(w, true), MaskSite::None, "{w:#010x}");
             assert_eq!(mask_site(w, false), MaskSite::None, "{w:#010x}");
         }
-        // A reserved-`mew` load word is refused, not a panic.
-        assert_eq!(mask_site(vle_masked | (1 << 28), true), MaskSite::None);
+        // A matrix tile load (`mew` with width 7) is masked like any other; a
+        // `mew` word that is still reserved is refused, not a panic.
+        assert_eq!(
+            mask_site(vle_masked | (1 << 28), true),
+            MaskSite::MemCapture
+        );
+        let reserved = (1 << 28) | (5 << 15) | (0b110 << 12) | LOAD_FP;
+        assert_eq!(mask_site(reserved, true), MaskSite::None);
+        // The scaled multiply-accumulates (`vm = 0`) read `v0` as data.
+        assert_eq!(mask_site(0x5420_9457, true), MaskSite::None);
     }
 
     /// `vm = 0` on a carry/merge op reads `v0` as data: every lane runs. The

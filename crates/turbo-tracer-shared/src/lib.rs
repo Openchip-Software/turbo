@@ -3,6 +3,7 @@
 //! the ROI marker types. The trace formats themselves live in the submodules.
 
 pub mod bbt;
+pub mod ime;
 pub mod inspector;
 pub mod jitdump;
 pub mod metadata;

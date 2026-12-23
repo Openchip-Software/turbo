@@ -14,6 +14,7 @@ use crate::processing::enricher::Modules;
 use crate::processing::ElfMetadata;
 use crate::RerfError;
 use turbo_tracer_shared::bbt::{bbt_addr_join, bbt_decode, BbtRecord, MemGroupKind};
+use turbo_tracer_shared::ime::VtypeFields;
 /// Wire format of an incoming trace stream.
 ///
 /// One variant today, but the [`DataProcessor`] still dispatches on it: what
@@ -61,6 +62,8 @@ pub struct BbtDict {
     /// it as carrying one `MASK` record per execution (the dictionary's
     /// `BBT_DESC_MASK_SLOT`).
     mask_arena: Vec<bool>,
+    /// As `mask_arena`, for `VTYPE` records (`BBT_DESC_VTYPE_SLOT`).
+    vtype_arena: Vec<bool>,
     /// Per block, indexed by dictionary ID: the raw instruction bytes the
     /// producer shipped with the entry (`BBT_DESC_HAS_CODE`), for code the
     /// program image may not hold -- JIT buffers, rewritten code. `None` for
@@ -69,7 +72,7 @@ pub struct BbtDict {
 }
 
 /// One block's slice of [`BbtDict::pc_arena`]. `u32`/`u16` rather than `usize`
-/// so the table stays 8 bytes per block and cache-resident: a QEMU TB is capped
+/// so the table stays 12 bytes per block and cache-resident: a QEMU TB is capped
 /// far below 65,536 instructions, and the arena is bounded by static code size.
 #[derive(Clone, Copy)]
 struct BlockSpan {
@@ -78,6 +81,8 @@ struct BlockSpan {
     /// How many of the block's instructions carry a `MASK` record, i.e. how
     /// many records one execution of it must bring.
     mask_slots: u16,
+    /// As `mask_slots`, for `VTYPE` records.
+    vtype_slots: u16,
 }
 
 impl BbtDict {
@@ -86,6 +91,7 @@ impl BbtDict {
             pc_arena: Vec::new(),
             blocks: Vec::new(),
             mask_arena: Vec::new(),
+            vtype_arena: Vec::new(),
             code: Vec::new(),
         }
     }
@@ -105,6 +111,17 @@ impl BbtDict {
         Some((
             self.mask_arena.get(off..off + span.len as usize)?,
             span.mask_slots,
+        ))
+    }
+
+    /// As [`Self::mask_slots`], for `VTYPE` records.
+    #[inline(always)]
+    fn vtype_slots(&self, id: u32) -> Option<(&[bool], u16)> {
+        let span = *self.blocks.get(id as usize)?;
+        let off = span.off as usize;
+        Some((
+            self.vtype_arena.get(off..off + span.len as usize)?,
+            span.vtype_slots,
         ))
     }
 
@@ -156,13 +173,18 @@ impl BbtDict {
         let mut pc = desc.start_pc;
         self.pc_arena.reserve(desc.insn_sizes.len());
         self.mask_arena.reserve(desc.insn_sizes.len());
+        self.vtype_arena.reserve(desc.insn_sizes.len());
         let mut mask_slots: u16 = 0;
+        let mut vtype_slots: u16 = 0;
         for (i, &size) in desc.insn_sizes.iter().enumerate() {
             self.pc_arena.push(pc);
             pc += u64::from(size);
             let slot = desc.is_mask_slot(i);
             self.mask_arena.push(slot);
             mask_slots += u16::from(slot);
+            let slot = desc.is_vtype_slot(i);
+            self.vtype_arena.push(slot);
+            vtype_slots += u16::from(slot);
         }
         if let Some(code) = &desc.code {
             let want: usize = desc.insn_sizes.iter().map(|&s| usize::from(s)).sum();
@@ -179,6 +201,7 @@ impl BbtDict {
             off,
             len,
             mask_slots,
+            vtype_slots,
         });
         self.code.push(desc.code.as_deref().map(Box::from));
         Ok(())
@@ -252,6 +275,15 @@ pub struct BbtBlock<'a> {
     pub mask_slots: &'a [bool],
     /// How many of [`BbtBlock::mask_slots`] are set (0 for most blocks).
     pub mask_slot_count: u16,
+    /// The `VTYPE` records of this block's matrix (IME) instructions and
+    /// `vsetvl`, in program order.
+    pub vtypes: VtypeRecords<'a>,
+    /// Per instruction, parallel to [`BbtBlock::pcs`]: whether it carries one
+    /// of [`BbtBlock::vtypes`]. Declared and checked like
+    /// [`BbtBlock::mask_slots`].
+    pub vtype_slots: &'a [bool],
+    /// How many of [`BbtBlock::vtype_slots`] are set (0 for most blocks).
+    pub vtype_slot_count: u16,
     /// The block's raw instruction bytes, when the producer shipped them with
     /// its dictionary entry (JIT or rewritten code; see `BBT_DESC_HAS_CODE`).
     /// A consumer that cannot find these exact bytes in the program image
@@ -281,9 +313,35 @@ impl<'a> Iterator for MaskCounts<'a> {
             self.pos += 4;
             match bbt_decode(word) {
                 BbtRecord::Mask(inactive) => return Some(u64::from(inactive)),
+                BbtRecord::Vtype(_) => {}
                 // A MEM header (and its body) sits in the same region; it
                 // belongs to the memory cursor, and stepping over it keeps the
                 // two cursors independent.
+                BbtRecord::Mem { len, .. } => self.pos += 8 * len as usize,
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// The `VTYPE` records following one `BLOCK` record: a third cursor over the
+/// region [`MaskCounts`] and [`MemGroups`] slice.
+#[derive(Debug, Clone, Copy)]
+pub struct VtypeRecords<'a> {
+    records: &'a [u8],
+    pos: usize,
+}
+
+impl Iterator for VtypeRecords<'_> {
+    type Item = VtypeFields;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let word = word_at(self.records, self.pos)?;
+            self.pos += 4;
+            match bbt_decode(word) {
+                BbtRecord::Vtype(v) => return Some(VtypeFields::unpack(v)),
+                BbtRecord::Mask(_) => {}
                 BbtRecord::Mem { len, .. } => self.pos += 8 * len as usize,
                 _ => return None,
             }
@@ -361,7 +419,7 @@ impl<'a> MemGroups<'a> {
     /// Byte length of the whole region of callback records starting at `pos`,
     /// so it can be sliced out in one pass and validated in another.
     ///
-    /// `MASK` words are skipped, not stopped at: a masked op that accessed
+    /// `MASK` and `VTYPE` words are skipped, not stopped at: a masked op that accessed
     /// memory emits its group *then* its count, so a later op's group follows
     /// an earlier op's count, and a walk that treated `MASK` as the end of the
     /// run would silently drop every group after it. This *is* the block's
@@ -371,7 +429,7 @@ impl<'a> MemGroups<'a> {
         let start = pos;
         while let Some(word) = word_at(records, pos) {
             match bbt_decode(word) {
-                BbtRecord::Mask(_) => {
+                BbtRecord::Mask(_) | BbtRecord::Vtype(_) => {
                     pos += 4;
                     continue;
                 }
@@ -414,7 +472,7 @@ impl<'a> Iterator for MemGroups<'a> {
         loop {
             let word = word_at(self.records, self.pos)?;
             match bbt_decode(word) {
-                BbtRecord::Mask(_) => {
+                BbtRecord::Mask(_) | BbtRecord::Vtype(_) => {
                     // The mask cursor's word; step over it. Both kinds were
                     // validated when the region was sliced out, so a malformed
                     // group never reaches here.
@@ -506,6 +564,14 @@ impl<'a> Iterator for BbtBatch<'a> {
                      always trails the record of the block containing that instruction."
                 ))));
             }
+            BbtRecord::Vtype(_) => {
+                return Some(Err(RerfError::trace_decoding_failed(
+                    "BBT vtype record with no block record in front of it. It is \
+                     emitted by an instruction's callback, so it always trails the \
+                     record of the block containing that instruction."
+                        .to_string(),
+                )));
+            }
             BbtRecord::Reserved(w) => {
                 return Some(Err(RerfError::trace_decoding_failed(format!(
                     "BBT record {w:#010x} uses a reserved tag. PARTIAL/SYNC are \
@@ -563,6 +629,24 @@ impl<'a> Iterator for BbtBatch<'a> {
             ))));
         }
 
+        let vtypes = VtypeRecords {
+            records: region,
+            pos: 0,
+        };
+        let (vtype_slots, vtype_slot_count) = self
+            .dict
+            .vtype_slots(id)
+            .expect("a block that resolved its PCs has vtype flags");
+        let carried = vtypes.count();
+        if carried != usize::from(vtype_slot_count) {
+            return Some(Err(RerfError::trace_decoding_failed(format!(
+                "BBT block {id} (PC {:#x}) carries {carried} VTYPE record(s), but its \
+                 dictionary entry flags {vtype_slot_count} instruction(s) as carrying one \
+                 per execution, so the stream is corrupt.",
+                pcs[0]
+            ))));
+        }
+
         // Peek the trailing `vl`, if this block ends in a `vsetvl*` or a `vl*ff`.
         let mut vl = None;
         if let Some(next) = self.word_at(self.pos) {
@@ -591,6 +675,9 @@ impl<'a> Iterator for BbtBatch<'a> {
             masks,
             mask_slots,
             mask_slot_count,
+            vtypes,
+            vtype_slots,
+            vtype_slot_count,
             code: self.dict.code(id),
         }))
     }
@@ -757,6 +844,7 @@ mod bbt_tests {
                 start_pc,
                 insn_sizes: sizes.iter().map(|b| b & !flag).collect(),
                 mask_slots: sizes.iter().map(|b| b & flag != 0).collect(),
+                vtype_slots: vec![],
                 code: None,
             })
             .expect("entry must intern");
@@ -789,6 +877,7 @@ mod bbt_tests {
                 start_pc: 0x1000,
                 insn_sizes: vec![4],
                 mask_slots: vec![],
+                vtype_slots: vec![],
                 code: None,
             })
             .expect_err("a gap must be rejected");
@@ -804,6 +893,7 @@ mod bbt_tests {
                 start_pc: 0x1000,
                 insn_sizes: vec![],
                 mask_slots: vec![],
+                vtype_slots: vec![],
                 code: None,
             })
             .is_err());
@@ -868,7 +958,7 @@ mod bbt_tests {
     #[test]
     fn a_reserved_tag_is_an_error_not_an_end_of_stream() {
         let dict = dict_of(&[(0, 0x1000, &[4])]);
-        let recs = records(&[(0xC << 28) | 3]);
+        let recs = records(&[(0xA << 28) | 3]);
         let err = BbtBatch::new(&dict, &recs).next().unwrap().unwrap_err();
         assert!(format!("{err}").contains("reserved tag"), "{err}");
     }

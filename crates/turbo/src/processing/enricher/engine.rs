@@ -14,9 +14,10 @@
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use turbo_tracer_shared::ime::VtypeFields;
 use turbo_tracer_shared::RoiRtMarker;
 
-use crate::common::{PerformanceData, RoiInfo};
+use crate::common::{Lmul, PerformanceData, RoiInfo};
 
 /// One open ROI begin: `(begin_instr, flame_node)`, carried from the begin
 /// marker to the end marker that closes it -- the region's start of the
@@ -399,6 +400,12 @@ struct LoopCtx {
     /// always empty on the E-Trace path, which carries no lane counts. Read by
     /// `commit_one` with the instruction's index in the block.
     mask_slots: Vec<bool>,
+    /// The current block's `VTYPE` records and the slots they belong to, as
+    /// `mask_pending`/`mask_slots`. Refilled per block, so nothing carries over.
+    vtype_pending: std::collections::VecDeque<VtypeFields>,
+    vtype_slots: Vec<bool>,
+    /// Union of the two slot lists: the instructions a memo cannot cover.
+    record_slots: Vec<bool>,
     /// Per-PC FIFO of ROI runtime markers, taken from `Enricher::marker_pending`.
     markers_by_pc: std::collections::HashMap<u64, std::collections::VecDeque<RoiRtMarker>>,
     /// Run-fixed `SYSTEM_VLEN`, read once per batch.
@@ -652,6 +659,17 @@ impl Enricher {
             if block.mask_slot_count > 0 {
                 ctx.mask_slots.extend_from_slice(block.mask_slots);
             }
+            ctx.vtype_pending.clear();
+            ctx.vtype_slots.clear();
+            if block.vtype_slot_count > 0 {
+                ctx.vtype_pending.extend(block.vtypes);
+                ctx.vtype_slots.extend_from_slice(block.vtype_slots);
+            }
+            ctx.record_slots.clear();
+            if block.mask_slot_count > 0 || block.vtype_slot_count > 0 {
+                let slots = block.mask_slots.iter().zip(block.vtype_slots);
+                ctx.record_slots.extend(slots.map(|(&m, &v)| m || v));
+            }
             self.fast_stats.blocks_seen += 1;
             self.model_block_cache(&block, &ctx)?;
             self.commit_block(&mut ctx, block.id, block.pcs, block.code)?;
@@ -749,13 +767,13 @@ impl Enricher {
         let module_index = self.block_cache.module_index(
             id,
             pcs,
-            &ctx.mask_slots,
+            &ctx.record_slots,
             &self.modules.decoder,
             &self.modules.resolver,
         );
         let Some(module_index) = module_index else {
             self.fast_stats.blocks_unmemoized += 1;
-            if ctx.mask_slots.is_empty() {
+            if ctx.record_slots.is_empty() {
                 return self.commit_window(ctx, pcs);
             }
             // Every instruction individually: the run cache's memoized runs
@@ -902,6 +920,9 @@ impl Enricher {
             vl_index: 0,
             mask_pending: std::mem::take(&mut self.mask_pending),
             mask_slots: Vec::new(),
+            vtype_pending: std::collections::VecDeque::new(),
+            vtype_slots: Vec::new(),
+            record_slots: Vec::new(),
             markers_by_pc,
             vlen_bytes,
             cached_func_range: None,
@@ -1517,6 +1538,26 @@ impl Enricher {
                 }
 
                 // ========== Step 2: Track VL/SEW ==========
+                // A `vsetvl` takes SEW and LMUL from a register, and a matrix
+                // instruction needs lambda: the tracer sent what it saw. For
+                // the latter SEW and LMUL are already the tracked ones.
+                let vtype = if ctx.vtype_slots.get(index).copied().unwrap_or(false) {
+                    let Some(fields) = ctx.vtype_pending.pop_front() else {
+                        anyhow::bail!(
+                            "VTYPE slot at PC {pc:#x} found no record queued; the decoder \
+                             checks each block's records against its flagged slots, so \
+                             this is a consumer bug"
+                        );
+                    };
+                    // A reserved SEW is an illegal vtype, which sets vl = 0.
+                    if fields.sew <= 3 {
+                        self.vl_tracker.current_sew = Some(fields.sew);
+                        self.vl_tracker.current_lmul = Lmul::from_vlmul(fields.lmul);
+                    }
+                    Some(fields)
+                } else {
+                    None
+                };
                 let vl_value = self.vl_tracker.process_instruction(
                     &ins,
                     pc,
@@ -1571,6 +1612,10 @@ impl Enricher {
                     self.vl_tracker.current_lmul,
                     vlen_bytes,
                 );
+
+                if let Some(fields) = vtype {
+                    delta.set_matrix_macs(&ins_class, fields, vlen_bytes);
+                }
 
                 // Pair this execution with its traced mask count if the
                 // producer flagged this slot of the block (on the BBT path
@@ -2188,7 +2233,7 @@ mod tests {
             &mut d,
             1,
             carry_merge_symbol("masked_ops"),
-            &flags.map(|f| desc_size_byte(4, f)),
+            &flags.map(|f| desc_size_byte(4, f, false)),
         );
         d
     }
