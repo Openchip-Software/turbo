@@ -74,9 +74,10 @@ pub fn is_mask_mem(ins: &riscv_isa::Instruction) -> bool {
     matches!(ins, I::VLM_V { .. } | I::VSM_V { .. })
 }
 
-/// Whether `ins` is an indexed (gather/scatter) vector load or store.
+/// Whether `ins` is a vector load or store that moves SEW-wide data: indexed
+/// (gather/scatter), or a matrix tile (IME), which encodes no width at all.
 ///
-/// These are the ops whose numeric suffix is the **index** element width, not
+/// The indexed ones are the ops whose numeric suffix is the **index** element width, not
 /// the data width: `vluxei32.v` under `SEW=64` reads 32-bit offsets to move
 /// 64-bit data. `Instruction::bytes_moved` has no access to `vtype` and so
 /// approximates the data width with the index width, which is only correct
@@ -110,7 +111,23 @@ pub fn is_indexed_mem(ins: &riscv_isa::Instruction) -> bool {
             | I::VLOXSEG_V { .. }
             | I::VSUXSEG_V { .. }
             | I::VSOXSEG_V { .. }
+            | I::VMTL_V { .. }
+            | I::VMTTL_V { .. }
+            | I::VMTS_V { .. }
+            | I::VMTTS_V { .. }
     )
+}
+
+/// The widening factor of a matrix multiply-accumulate (IME), or 0 for
+/// anything else.
+pub fn mmacc_widen(ins: &riscv_isa::Instruction) -> u32 {
+    use riscv_isa::Instruction as I;
+    match ins {
+        I::VMMACC_VV { widen, .. } | I::VFMMACC_VV { widen, .. } | I::VFIMMACC_VV { widen, .. } => {
+            *widen
+        }
+        _ => 0,
+    }
 }
 
 /// The `(nf, eew)` of a segment load/store, or `None` for anything else.
@@ -196,6 +213,9 @@ pub struct InsnClass {
     /// Mask load/store (`vlm.v`/`vsm.v`), which runs at `evl = ceil(vl/8)`
     /// rather than `vl`. See [`is_mask_mem`].
     pub mask_mem: bool,
+    /// Widening factor of a matrix multiply-accumulate, 0 for anything else.
+    /// See [`InsnDelta::set_matrix_macs`].
+    pub mmacc_widen: u8,
 }
 
 // Classification flag bits for `InsnClass::flags`.
@@ -291,6 +311,7 @@ impl InsnClass {
                 elem_mult
             },
             mask_mem: is_mask_mem(ins),
+            mmacc_widen: mmacc_widen(ins) as u8,
         }
     }
 
@@ -333,8 +354,11 @@ pub struct InsnDelta {
     /// Copy of [`InsnClass::flags`], so applying a delta needs only one struct.
     pub flags: u16,
     /// Architectural vector length for this execution (1 for scalar ops).
-    /// Drives the VL histograms and the float/FMA element counters.
+    /// Drives the VL histograms.
     pub vl: u64,
+    /// Arithmetic operations for the float/FMA element counters: `vl`, except
+    /// for a matrix multiply-accumulate, which does many per element of `vl`.
+    pub ops: u64,
     /// Memory/compute elements touched -- [`InsnClass::vector_elements`] for
     /// vector ops, 1 for scalar.
     pub elems: u64,
@@ -400,6 +424,7 @@ impl InsnDelta {
         InsnDelta {
             flags: class.flags,
             vl,
+            ops: vl,
             elems,
             bytes_moved,
             // No traced mask at the per-instruction derivation site; the
@@ -408,6 +433,22 @@ impl InsnDelta {
             inactive: 0,
             sew: current_sew,
             lmul: current_lmul.map(|l| l.to_vlmul()),
+        }
+    }
+
+    /// Set [`ops`](Self::ops) of a matrix multiply-accumulate from the `vtype`
+    /// it ran under; a no-op for any other class. The count depends on lambda,
+    /// which only a BBT trace's `VTYPE` record carries: without one, `ops`
+    /// stays at `vl`, which is too low.
+    #[inline]
+    pub fn set_matrix_macs(
+        &mut self,
+        class: &InsnClass,
+        fields: turbo_tracer_shared::ime::VtypeFields,
+        vlen_bytes: u16,
+    ) {
+        if class.mmacc_widen != 0 {
+            self.ops = fields.macs(self.vl, class.mmacc_widen.into(), vlen_bytes.into());
         }
     }
 }
@@ -486,5 +527,55 @@ mod tests {
         );
         assert_eq!(seg.vector_elements(8), 16);
         assert_eq!(inactive_elems(&seg, 8, 3), 6, "2 fields per off lane");
+    }
+
+    /// A `vfwmmacc.vv` at VLEN 16384, e32/m1, lambda 16, vl 512 multiplies a
+    /// 32x32x32 tile; a tile load at the same `vtype` moves `vl` words.
+    #[test]
+    fn matrix_ops_count_macs_and_sew_wide_bytes() {
+        let fields = turbo_tracer_shared::ime::VtypeFields {
+            sew: 2,
+            lmul: 0,
+            lambda: 5,
+        };
+        let delta = |word: u32| {
+            let ins = decode(word);
+            let class = InsnClass::from_instruction(&ins, 2048);
+            let mut d = InsnDelta::new(&class, &ins, Some(512), Some(2), Some(Lmul::M1), 2048);
+            d.set_matrix_macs(&class, fields, 2048);
+            d
+        };
+        let mmacc = delta(0x5620_9257);
+        assert_eq!((mmacc.vl, mmacc.elems, mmacc.ops), (512, 512, 32 * 32 * 32));
+        assert_eq!(mmacc.flags, IC_VECTOR | IC_FLOAT | IC_FMA);
+        let int = delta(0xe220_8457);
+        assert_eq!(int.ops, 32 * 32 * 16);
+        assert_eq!(int.flags, IC_VECTOR | IC_FMA | IC_INT_FMA);
+        let load = delta(0x1388_7207);
+        assert_eq!((load.elems, load.ops, load.bytes_moved), (512, 512, 2048));
+        assert_eq!(load.flags, IC_VECTOR | IC_LOAD | IC_INDEXED_MEM);
+        let store = delta(0x1387_7227);
+        assert_eq!(store.bytes_moved, 2048);
+        assert_eq!(store.flags, IC_VECTOR | IC_STORE | IC_INDEXED_MEM);
+    }
+
+    /// Every matrix encoding decodes and disassembles as the IME SDK's objdump
+    /// does (which spells registers by ABI name).
+    #[test]
+    fn matrix_instructions_disassemble() {
+        for (word, text) in [
+            (0x1388_7207, "vmtl.v v4, (x16), x24"),
+            (0x1387_7227, "vmts.v v4, (x14), x24"),
+            (0x1295_f407 | 1 << 26, "vmttl.v v8, (x11), x9"),
+            (0x1295_f427 | 1 << 26, "vmtts.v v8, (x11), x9"),
+            (0x5620_9257, "vfwmmacc.vv v4, v1, v2"),
+            (0x5a20_9257, "vfqmmacc.vv v4, v1, v2"),
+            (0x5220_9257, "vfmmacc.vv v4, v1, v2"),
+            (0xe220_8457, "vmmacc.vv v8, v1, v2"),
+            (0xe620_8457, "vwmmacc.vv v8, v1, v2"),
+            (0xea20_8457, "vqmmacc.vv v8, v1, v2"),
+        ] {
+            assert_eq!(decode(word).to_string(), text, "{word:#010x}");
+        }
     }
 }

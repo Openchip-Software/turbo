@@ -142,7 +142,7 @@ impl BlockCache {
         &mut self,
         id: u32,
         pcs: &[u64],
-        mask_slots: &[bool],
+        record_slots: &[bool],
         decoders: &MultiDecoder,
         resolver: &MultiResolver,
     ) -> Option<usize> {
@@ -152,7 +152,7 @@ impl BlockCache {
         }
         if self.blocks[idx].is_none() {
             self.blocks_interned += 1;
-            let info = self.intern(pcs, mask_slots, decoders, resolver);
+            let info = self.intern(pcs, record_slots, decoders, resolver);
             if info.is_none() {
                 self.blocks_unusable += 1;
             }
@@ -251,7 +251,7 @@ impl BlockCache {
     fn intern(
         &self,
         pcs: &[u64],
-        mask_slots: &[bool],
+        record_slots: &[bool],
         decoders: &MultiDecoder,
         resolver: &MultiResolver,
     ) -> Option<BlockInfo> {
@@ -296,13 +296,13 @@ impl BlockCache {
         for (i, &pc) in pcs.iter().enumerate() {
             let (ins, bytes, class, marker) =
                 decoder.get_instruction_class_and_marker_at(pc).ok()?;
-            // A slot the producer flagged as carrying a `MASK` record is split
+            // A slot the producer flagged as carrying a `MASK` or `VTYPE` record is split
             // out like a `vsetvl*`: its record pairs with exactly the moment
             // `commit_one` runs it, and a memoized segment pops nothing. The
             // flags are the producer's, from the block's dictionary entry, and
             // fixed per block ID -- so they are safe to bake into the memo.
-            let mask_slot = mask_slots.get(i).copied().unwrap_or(false);
-            if marker.is_some() || writes_vl(&ins) || mask_slot {
+            let record_slot = record_slots.get(i).copied().unwrap_or(false);
+            if marker.is_some() || writes_vl(&ins) || record_slot {
                 if !insns.is_empty() {
                     segments.push(Segment::Run(RunSeg {
                         off: run_off,

@@ -27,7 +27,8 @@
 //! | `0xE` | [`BBT_TAG_ADDR`] — 28 bits of an address value; see [`MemGroupKind`] |
 //! | `0xF` | [`BBT_TAG_VL`] — a `vsetvl*` or a `vl*ff` produced this `vl`; value is the `vl` |
 //! | `0xB` | [`BBT_TAG_MASK`] — a masked (`vm = 0`) vector op turned off this many lanes |
-//! | `0x1`..=`0xC` | reserved (minus `MASK`); see the note on `PARTIAL`/`SYNC` below |
+//! | `0xC` | [`BBT_TAG_VTYPE`]: the `vtype` an IME instruction ran under, or a `vsetvl` set |
+//! | `0x1`..=`0xA` | reserved; see the note on `PARTIAL`/`SYNC` below |
 //!
 //! A `MEM` group is one `MEM` header followed by `n` address *pairs* (`ADDR`
 //! low half, then `ADDR` high half). The groups of a block follow that block's
@@ -101,20 +102,20 @@
 /// `BBT3` added optional raw instruction bytes to dictionary entries
 /// ([`BBT_DESC_HAS_CODE`]); a `BBT2` chunk is a valid `BBT3` chunk without them,
 /// so both are read.
-pub const BBT_CHUNK_MAGIC: [u8; 4] = *b"BBT3";
+pub const BBT_CHUNK_MAGIC: [u8; 4] = *b"BBT4";
 
-/// Older chunk magic still accepted by [`parse_chunk`]: its entries never set
-/// [`BBT_DESC_HAS_CODE`], so they decode unchanged.
-pub const BBT_CHUNK_MAGIC_COMPAT: [u8; 4] = *b"BBT2";
+/// Older chunk magics still accepted by [`parse_chunk`]: their entries never
+/// set the flags added since, so they decode unchanged.
+pub const BBT_CHUNK_MAGIC_COMPAT: [[u8; 4]; 2] = [*b"BBT2", *b"BBT3"];
 
 /// Format revision carried by [`BBT_CHUNK_MAGIC`], also stamped into
 /// `turbo_metadata.json` as `bbt_format` by the producer.
-pub const BBT_FORMAT_VERSION: u32 = 3;
+pub const BBT_FORMAT_VERSION: u32 = 4;
 
 /// Whether a consumer of format [`BBT_FORMAT_VERSION`] can read a trace stamped
 /// `version`.
 pub const fn bbt_format_readable(version: u32) -> bool {
-    version == 2 || version == 3
+    version >= 2 && version <= BBT_FORMAT_VERSION
 }
 
 /// Flag bit in a dictionary entry's `n_insns` field: the entry carries the
@@ -133,6 +134,13 @@ pub const BBT_DESC_HAS_CODE: u16 = 0x8000;
 /// of this instruction carries exactly one `MASK` record. Instruction sizes are
 /// 2 or 4, so the bit is free. See the `MASK` section of the module docs.
 pub const BBT_DESC_MASK_SLOT: u8 = 0x80;
+
+/// Flag bit in a dictionary entry's per-instruction size byte: every execution
+/// of this instruction carries exactly one `VTYPE` record.
+pub const BBT_DESC_VTYPE_SLOT: u8 = 0x40;
+
+/// All flag bits of a size byte.
+pub const BBT_DESC_SLOT_FLAGS: u8 = BBT_DESC_MASK_SLOT | BBT_DESC_VTYPE_SLOT;
 
 /// Size of a chunk's header: [`BBT_CHUNK_MAGIC`] plus the two `u32` section
 /// lengths written by [`encode_chunk`].
@@ -154,6 +162,14 @@ pub const BBT_TAG_MEM: u32 = 0xD;
 /// Tag: a masked (`vm = 0`) vector op turned this many lanes off. See the
 /// `MASK` section of the [module docs](self).
 pub const BBT_TAG_MASK: u32 = 0xB;
+/// Tag: the `vtype` fields of an IME instruction or a `vsetvl`, as packed by
+/// [`crate::ime::VtypeFields::pack`].
+///
+/// SEW, LMUL and lambda decide what a matrix instruction does, and none of them
+/// is in its encoding; a register-form `vsetvl` takes them from a register.
+/// Paired like `MASK`: [`BBT_DESC_VTYPE_SLOT`] flags the instructions that carry
+/// one record per execution, which sits in the block's callback region.
+pub const BBT_TAG_VTYPE: u32 = 0xC;
 /// Tag: one half of an address value. Values travel as a low-half word followed
 /// by a high-half word, 28 bits each.
 pub const BBT_TAG_ADDR: u32 = 0xE;
@@ -336,6 +352,12 @@ pub fn bbt_mask(inactive: u64) -> u32 {
     (BBT_TAG_MASK << BBT_TAG_SHIFT) | v
 }
 
+/// Encode a `VTYPE` record.
+#[inline(always)]
+pub fn bbt_vtype(fields: crate::ime::VtypeFields) -> u32 {
+    (BBT_TAG_VTYPE << BBT_TAG_SHIFT) | fields.pack()
+}
+
 /// One decoded record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BbtRecord {
@@ -345,6 +367,8 @@ pub enum BbtRecord {
     Vl(u32),
     /// A masked (`vm = 0`) vector op turned this many lanes off.
     Mask(u32),
+    /// The packed `vtype` fields of an IME instruction or a `vsetvl`.
+    Vtype(u32),
     /// Header of a vector memory op's address group: its kind, and how many
     /// 64-bit values (i.e. `2 * len` `Addr` records) follow.
     ///
@@ -365,6 +389,7 @@ pub fn bbt_decode(word: u32) -> BbtRecord {
         BBT_TAG_BLOCK => BbtRecord::Block(word & BBT_VALUE_MASK),
         BBT_TAG_VL => BbtRecord::Vl(word & BBT_VALUE_MASK),
         BBT_TAG_MASK => BbtRecord::Mask(word & BBT_VALUE_MASK),
+        BBT_TAG_VTYPE => BbtRecord::Vtype(word & BBT_VALUE_MASK),
         BBT_TAG_MEM => BbtRecord::Mem {
             kind: (word & BBT_VALUE_MASK) >> BBT_MEM_KIND_SHIFT,
             len: word & BBT_MEM_MAX_LEN,
@@ -401,6 +426,9 @@ pub struct BlockDesc {
     /// means no slot is flagged -- the common case, and what a block with no
     /// masked op (or a run with `mask_capture=off`) decodes to.
     pub mask_slots: Vec<bool>,
+    /// As [`BlockDesc::mask_slots`], for `VTYPE` records
+    /// ([`BBT_DESC_VTYPE_SLOT`]).
+    pub vtype_slots: Vec<bool>,
     /// The block's raw instruction bytes ([`BBT_DESC_HAS_CODE`]), `sum(insn_sizes)`
     /// long, when the producer shipped them.
     pub code: Option<Vec<u8>>,
@@ -422,6 +450,11 @@ impl BlockDesc {
     /// Whether instruction `i` of the block carries a `MASK` record.
     pub fn is_mask_slot(&self, i: usize) -> bool {
         self.mask_slots.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether instruction `i` of the block carries a `VTYPE` record.
+    pub fn is_vtype_slot(&self, i: usize) -> bool {
+        self.vtype_slots.get(i).copied().unwrap_or(false)
     }
 }
 
@@ -454,7 +487,7 @@ pub fn encode_block_desc_with_code(
     debug_assert!(code.is_none_or(|c| c.len()
         == insn_sizes
             .iter()
-            .map(|&b| usize::from(b & !BBT_DESC_MASK_SLOT))
+            .map(|&b| usize::from(b & !BBT_DESC_SLOT_FLAGS))
             .sum::<usize>()));
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&start_pc.to_le_bytes());
@@ -467,11 +500,13 @@ pub fn encode_block_desc_with_code(
 }
 
 /// One dictionary size byte: the instruction's size, flagged with
-/// [`BBT_DESC_MASK_SLOT`] when every execution of it carries a `MASK` record.
+/// [`BBT_DESC_MASK_SLOT`] / [`BBT_DESC_VTYPE_SLOT`] when every execution of it
+/// carries a `MASK` / `VTYPE` record.
 #[inline]
-pub fn desc_size_byte(size: u8, mask_slot: bool) -> u8 {
-    debug_assert!(size & BBT_DESC_MASK_SLOT == 0);
+pub fn desc_size_byte(size: u8, mask_slot: bool, vtype_slot: bool) -> u8 {
+    debug_assert!(size & BBT_DESC_SLOT_FLAGS == 0);
     size | if mask_slot { BBT_DESC_MASK_SLOT } else { 0 }
+        | if vtype_slot { BBT_DESC_VTYPE_SLOT } else { 0 }
 }
 
 /// Frame the dictionary entry at the front of `bytes` without decoding it:
@@ -485,7 +520,7 @@ pub fn desc_entry_frame(bytes: &[u8]) -> Option<(u32, usize, usize)> {
     let code: usize = if n_field & BBT_DESC_HAS_CODE != 0 {
         sizes
             .iter()
-            .map(|&b| usize::from(b & !BBT_DESC_MASK_SLOT))
+            .map(|&b| usize::from(b & !BBT_DESC_SLOT_FLAGS))
             .sum()
     } else {
         0
@@ -521,8 +556,9 @@ pub fn decode_block_descs(mut bytes: &[u8]) -> Result<Vec<BlockDesc>, String> {
         // nosemgrep: tmp.global-rules.rules.dos-unbounded-memory-allocation
         let mut insn_sizes = Vec::with_capacity(n);
         let mut mask_slots = Vec::new();
+        let mut vtype_slots = Vec::new();
         for (i, &byte) in raw.iter().enumerate() {
-            let size = byte & !BBT_DESC_MASK_SLOT;
+            let size = byte & !BBT_DESC_SLOT_FLAGS;
             if size != 2 && size != 4 {
                 return Err(format!(
                     "BBT dictionary entry for id {id}: instruction {i} has size byte \
@@ -531,11 +567,14 @@ pub fn decode_block_descs(mut bytes: &[u8]) -> Result<Vec<BlockDesc>, String> {
                 ));
             }
             insn_sizes.push(size);
-            if byte & BBT_DESC_MASK_SLOT != 0 {
-                if mask_slots.is_empty() {
-                    mask_slots.resize(n, false);
+            for (flag, slots) in [
+                (BBT_DESC_MASK_SLOT, &mut mask_slots),
+                (BBT_DESC_VTYPE_SLOT, &mut vtype_slots),
+            ] {
+                if byte & flag != 0 {
+                    slots.resize(n, false);
+                    slots[i] = true;
                 }
-                mask_slots[i] = true;
             }
         }
         let mut used = 14 + n;
@@ -559,6 +598,7 @@ pub fn decode_block_descs(mut bytes: &[u8]) -> Result<Vec<BlockDesc>, String> {
             start_pc,
             insn_sizes,
             mask_slots,
+            vtype_slots,
             code,
         });
         bytes = &bytes[used..];
@@ -599,7 +639,9 @@ pub fn parse_chunk(buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if buf.len() < 12 {
         return Err(format!("BBT chunk too short: {} byte(s)", buf.len()));
     }
-    if &buf[0..3] == b"BBT" && buf[0..4] != BBT_CHUNK_MAGIC && buf[0..4] != BBT_CHUNK_MAGIC_COMPAT {
+    let magic: [u8; 4] = buf[0..4].try_into().unwrap();
+    let readable = magic == BBT_CHUNK_MAGIC || BBT_CHUNK_MAGIC_COMPAT.contains(&magic);
+    if magic.starts_with(b"BBT") && !readable {
         return Err(format!(
             "BBT chunk of format {:?}, but this decoder reads {:?}: the trace was \
              recorded by a different turbo tracer version. Re-record it with the \
@@ -608,7 +650,7 @@ pub fn parse_chunk(buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
             String::from_utf8_lossy(&BBT_CHUNK_MAGIC),
         ));
     }
-    if buf[0..4] != BBT_CHUNK_MAGIC && buf[0..4] != BBT_CHUNK_MAGIC_COMPAT {
+    if !readable {
         return Err(format!(
             "not a BBT chunk: expected magic {:?}, got {:?}. This usually means an \
              E-Trace stream is being decoded as BBT (or the reverse) -- check the \
@@ -671,8 +713,30 @@ mod tests {
     }
 
     #[test]
+    fn vtype_records_and_slots_round_trip() {
+        let f = crate::ime::VtypeFields {
+            sew: 2,
+            lmul: 7,
+            lambda: 5,
+        };
+        assert_eq!(bbt_decode(bbt_vtype(f)), BbtRecord::Vtype(f.pack()));
+        // A masked tile load carries both flags; its size survives them.
+        let mut d = Vec::new();
+        let sizes = [
+            desc_size_byte(4, true, true),
+            2,
+            desc_size_byte(4, false, true),
+        ];
+        encode_block_desc(&mut d, 0, 0x1000, &sizes);
+        let desc = &decode_block_descs(&d).unwrap()[0];
+        assert_eq!(desc.insn_sizes, [4, 2, 4]);
+        assert_eq!(desc.mask_slots, [true, false, false]);
+        assert_eq!(desc.vtype_slots, [true, false, true]);
+    }
+
+    #[test]
     fn reserved_tags_decode_as_reserved() {
-        let partial = (0xC << BBT_TAG_SHIFT) | 3;
+        let partial = (0xA << BBT_TAG_SHIFT) | 3;
         assert_eq!(bbt_decode(partial), BbtRecord::Reserved(partial));
     }
 
@@ -762,6 +826,7 @@ mod tests {
             start_pc: 0x1000,
             insn_sizes: vec![4, 2, 2, 4],
             mask_slots: vec![],
+            vtype_slots: vec![],
             code: None,
         };
         assert_eq!(d.pcs(), vec![0x1000, 0x1004, 0x1006, 0x1008]);
@@ -790,9 +855,9 @@ mod tests {
             0,
             0x1000,
             &[
-                desc_size_byte(4, false),
-                desc_size_byte(4, true),
-                desc_size_byte(2, true),
+                desc_size_byte(4, false, false),
+                desc_size_byte(4, true, false),
+                desc_size_byte(2, true, false),
             ],
         );
         encode_block_desc(&mut dict, 1, 0x2000, &[4, 2]);
@@ -805,12 +870,12 @@ mod tests {
         assert!(!descs[1].is_mask_slot(0));
     }
 
-    /// A size byte that is neither 2 nor 4 once the mask flag is stripped is
+    /// A size byte that is neither 2 nor 4 once the slot flags are stripped is
     /// not a RISC-V instruction, and other bits are not defined: refuse rather
     /// than reconstruct wrong PCs.
     #[test]
     fn undefined_size_bytes_are_rejected() {
-        for bad in [0u8, 3, 8, 0x40 | 4, 0x80] {
+        for bad in [0u8, 3, 8, 0x20 | 4, 0x40, 0x80] {
             let mut dict = Vec::new();
             encode_block_desc(&mut dict, 0, 0x1000, &[4, bad]);
             let err = decode_block_descs(&dict).expect_err("must be rejected");
@@ -870,7 +935,7 @@ mod tests {
             &mut d,
             1,
             0x7fff_0000,
-            &[4, desc_size_byte(2, true)],
+            &[4, desc_size_byte(2, true, false)],
             Some(&code),
         );
         encode_block_desc(&mut d, 2, 0x2000, &[4]);
@@ -887,10 +952,12 @@ mod tests {
     }
 
     #[test]
-    fn bbt2_chunks_are_still_read() {
+    fn older_chunks_are_still_read() {
         let mut c = encode_chunk(&[], &[]);
-        c[0..4].copy_from_slice(&BBT_CHUNK_MAGIC_COMPAT);
-        assert!(parse_chunk(&c).is_ok());
+        for magic in BBT_CHUNK_MAGIC_COMPAT {
+            c[0..4].copy_from_slice(&magic);
+            assert!(parse_chunk(&c).is_ok());
+        }
         c[3] = b'1';
         assert!(parse_chunk(&c).is_err());
     }

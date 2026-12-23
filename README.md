@@ -54,6 +54,16 @@ cargo build --release
 `turbo config check` logs one line per check and should end with
 `All checks passed.`. If it does not, the `ERROR` line names what to fix.
 
+### Matrix extension (IME)
+
+TURBO profiles programs that use the integrated matrix extension, if QEMU runs
+them. TURBO does not enable IME itself: `qemu_bin` must point to a QEMU with the
+extension, wrapped so that `x-zvvm=true` is appended to its `-cpu` argument.
+A `v*mmacc.vv` counts all the multiply-accumulates of its tile as FMA elements.
+An existing checkout needs `third-party/riscv-isa-ime.patch` applied in
+`third-party/riscv-isa`, or that directory removed and
+`third-party/initialize_dependency.sh` run again.
+
 ## Prerequisites
 
 | Requirement | Version | Why | Check with |

@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex};
 /// BBT (basic-block-trace) encoder state: per-hart record log, dictionary
 /// bookkeeping, and ROI side-channel buffering.
 use turbo_tracer_shared::bbt::{
-    bbt_mask, bbt_vl, encode_chunk_into, push_mem_group, MemGroupKind, BBT_CHUNK_HEADER_BYTES,
+    bbt_mask, bbt_vl, bbt_vtype, encode_chunk_into, push_mem_group, MemGroupKind,
+    BBT_CHUNK_HEADER_BYTES,
 };
 use turbo_tracer_shared::{BatchExtrasRef, RecordLogWriter, RoiRtMarker};
 
@@ -320,6 +321,8 @@ struct WriteStats {
     mem_groups: u64,
     /// `MASK` record words appended (4 bytes each, one per masked vector op).
     mask_records: u64,
+    /// `VTYPE` record words appended (4 bytes each).
+    vtype_records: u64,
     /// `ADDR` half-words appended (two per captured address or stride).
     addr_records: u64,
     /// `MEM` + `ADDR` words appended since the last flush; reset per window.
@@ -339,6 +342,7 @@ impl WriteStats {
         4 * (self.block_records
             + self.vl_records
             + self.mask_records
+            + self.vtype_records
             + self.mem_groups
             + self.addr_records)
     }
@@ -506,6 +510,16 @@ impl TraceEncoder {
         self.stats.mask_records += 1;
     }
 
+    /// Record the `vtype` fields a matrix instruction runs under, or a
+    /// `vsetvl` sets. Called from that instruction's execute callback, so it is
+    /// placed like [`Self::record_mask`]'s record.
+    #[inline]
+    pub fn record_vtype(&mut self, fields: turbo_tracer_shared::ime::VtypeFields) {
+        self.records
+            .extend_from_slice(&bbt_vtype(fields).to_le_bytes());
+        self.stats.vtype_records += 1;
+    }
+
     /// Hand this window's records, together with any dictionary entries interned
     /// since the last flush, to this hart's writer thread.
     ///
@@ -645,6 +659,7 @@ impl TraceEncoder {
                 s.mem_groups,
             ),
             ("bbt mask counts", 4 * s.mask_records, s.mask_records),
+            ("bbt vtype values", 4 * s.vtype_records, s.vtype_records),
             ("bbt block descriptors", s.dict_bytes, s.dict_entries),
             ("bbt chunk headers", s.chunk_header_bytes, s.batches),
             ("envelope + roi markers", envelope, s.roi_markers),

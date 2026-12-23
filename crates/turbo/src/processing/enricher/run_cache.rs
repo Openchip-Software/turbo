@@ -140,7 +140,7 @@ impl RunDelta {
 
         for RunInsn { ins, class, .. } in insns {
             let delta = InsnDelta::new(class, ins, key.vl, key.sew, key.lmul, vlen_bytes);
-            let (vl, elems, bytes_moved) = (delta.vl, delta.elems, delta.bytes_moved);
+            let (elems, bytes_moved) = (delta.elems, delta.bytes_moved);
             let flags = delta.flags;
 
             out.instructions += 1;
@@ -155,16 +155,16 @@ impl RunDelta {
             }
             if flags & IC_FLOAT != 0 {
                 out.float_instructions += 1;
-                out.float_elements += vl;
+                out.float_elements += delta.ops;
                 if flags & IC_FMA != 0 {
                     out.fmacc_instructions += 1;
-                    out.fmacc_elements += vl;
+                    out.fmacc_elements += delta.ops;
                     // FMA counts 2x for float ops, as in `apply_delta`.
-                    out.float_elements += vl;
+                    out.float_elements += delta.ops;
                 }
             }
             if flags & IC_INT_FMA != 0 {
-                out.fmacc_elements += vl;
+                out.fmacc_elements += delta.ops;
             }
             if flags & IC_LOAD != 0 {
                 out.load_bytes += bytes_moved;

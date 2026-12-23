@@ -1,0 +1,189 @@
+--- a/src/asm.rs
++++ b/src/asm.rs
+@@ -16,6 +16,21 @@
+ //   [6]     vta
+ //   [7]     vma
+ //   [10:8]  reserved (must be zero, else illegal vtype -> vill)
++/// The lambda immediate of a matrix tile load/store (0: none, use `vtype`).
++fn vlambda(lambda: u32) -> &'static str {
++    ["", ", L1", ", L2", ", L4", ", L8", ", L16", ", L32", ", L64"][(lambda & 0b111) as usize]
++}
++
++/// The widening infix of a matrix multiply-accumulate mnemonic.
++fn vwiden(widen: u32) -> &'static str {
++    match widen {
++        2 => "w",
++        4 => "q",
++        8 => "8w",
++        _ => "",
++    }
++}
++
+ /// Render the `, v0.t` suffix carried by masked vector instructions.
+ fn vmask(vm: u32) -> &'static str {
+     if vm == 0 {
+@@ -594,6 +609,28 @@
+                 write!(f, "vwsll.vi v{vd}, v{vs2}, {uimm}{}", vmask(*vm))
+             }
+             // RV64V vector segment load/stores:
++            Instruction::VMTL_V { lambda, vm, rs1, rs2, vd } => {
++                write!(f, "vmtl.v v{vd}, (x{rs1}), x{rs2}{}{}", vmask(*vm), vlambda(*lambda))
++            }
++            Instruction::VMTTL_V { lambda, vm, rs1, rs2, vd } => {
++                write!(f, "vmttl.v v{vd}, (x{rs1}), x{rs2}{}{}", vmask(*vm), vlambda(*lambda))
++            }
++            Instruction::VMTS_V { lambda, vm, rs1, rs2, vs3 } => {
++                write!(f, "vmts.v v{vs3}, (x{rs1}), x{rs2}{}{}", vmask(*vm), vlambda(*lambda))
++            }
++            Instruction::VMTTS_V { lambda, vm, rs1, rs2, vs3 } => {
++                write!(f, "vmtts.v v{vs3}, (x{rs1}), x{rs2}{}{}", vmask(*vm), vlambda(*lambda))
++            }
++            Instruction::VMMACC_VV { widen, vs2, vs1, vd } => {
++                write!(f, "v{}mmacc.vv v{vd}, v{vs1}, v{vs2}", vwiden(*widen))
++            }
++            Instruction::VFMMACC_VV { widen, vm, vs2, vs1, vd } => {
++                let scale = if *vm == 0 { ", v0.scale" } else { "" };
++                write!(f, "vf{}mmacc.vv v{vd}, v{vs1}, v{vs2}{scale}", vwiden(*widen))
++            }
++            Instruction::VFIMMACC_VV { widen, vs2, vs1, vd } => {
++                write!(f, "vf{}immacc.vv v{vd}, v{vs1}, v{vs2}, v0.scale", vwiden(*widen))
++            }
+             Instruction::VLSEG_V { nf, eew, vm, rs1, vd } => {
+                 write!(f, "vlseg{nf}e{eew}.v v{vd}, (x{rs1}){}", vmask(*vm))
+             }
+--- a/src/decode/full.rs
++++ b/src/decode/full.rs
+@@ -1747,6 +1747,34 @@
+             VSOXSEG_V { nf, eew: vew.unwrap(), vm, rs1, vs2: rs2, vs3: rd }
+         }
+ 
++        // Integrated matrix extension. The tile loads/stores use the `mew` bit
++        // that RVV reserves, with `nf` holding the lambda immediate.
++        (Op::LOAD_FP, 0b111, _) if ext_v && mew == 1 && mop == 0b00 => {
++            VMTL_V { lambda: nf - 1, vm, rs1, rs2, vd: rd }
++        }
++        (Op::LOAD_FP, 0b111, _) if ext_v && mew == 1 && mop == 0b01 => {
++            VMTTL_V { lambda: nf - 1, vm, rs1, rs2, vd: rd }
++        }
++        (Op::STORE_FP, 0b111, _) if ext_v && mew == 1 && mop == 0b00 => {
++            VMTS_V { lambda: nf - 1, vm, rs1, rs2, vs3: rd }
++        }
++        (Op::STORE_FP, 0b111, _) if ext_v && mew == 1 && mop == 0b01 => {
++            VMTTS_V { lambda: nf - 1, vm, rs1, rs2, vs3: rd }
++        }
++        // funct6[1:0] is log2 of the widening factor. The scaled (`vm == 0`)
++        // forms exist only for the widening ones.
++        (Op::FVV, 0b000, _) if rv64 && ext_v && funct6 >> 2 == 0b1110 && vm == 1 => {
++            VMMACC_VV { widen: 1 << (funct6 & 0b11), vs2: rs2, vs1: rs1, vd: rd }
++        }
++        (Op::FVV, 0b000, _) if rv64 && ext_v && funct6 >> 2 == 0b1110 && funct6 & 0b11 != 0 => {
++            VFIMMACC_VV { widen: 1 << (funct6 & 0b11), vs2: rs2, vs1: rs1, vd: rd }
++        }
++        (Op::FVV, 0b001, _)
++            if rv64 && ext_v && funct6 >> 2 == 0b0101 && (vm == 1 || funct6 & 0b11 != 0) =>
++        {
++            VFMMACC_VV { widen: 1 << (funct6 & 0b11), vm, vs2: rs2, vs1: rs1, vd: rd }
++        }
++
+         // Unknown:
+         _ => UNIMP,
+     }
+--- a/src/instruction.rs
++++ b/src/instruction.rs
+@@ -783,6 +783,21 @@
+     VLOXSEG_V { nf: u32, eew: u32, vm: u32, rs1: u32, vs2: u32, vd: u32 },
+     VSUXSEG_V { nf: u32, eew: u32, vm: u32, rs1: u32, vs2: u32, vs3: u32 },
+     VSOXSEG_V { nf: u32, eew: u32, vm: u32, rs1: u32, vs2: u32, vs3: u32 },
++    // Integrated matrix extension (IME: Zvvmm, Zvvfmm, Zvvmtls, Zvvmttls).
++    //
++    // Tile loads/stores: `lambda` is the raw 3-bit immediate (0: take lambda
++    // from `vtype`, n: 2^(n-1)), `rs2` the leading dimension in elements.
++    VMTL_V { lambda: u32, vm: u32, rs1: u32, rs2: u32, vd: u32 },
++    VMTTL_V { lambda: u32, vm: u32, rs1: u32, rs2: u32, vd: u32 },
++    VMTS_V { lambda: u32, vm: u32, rs1: u32, rs2: u32, vs3: u32 },
++    VMTTS_V { lambda: u32, vm: u32, rs1: u32, rs2: u32, vs3: u32 },
++    // Matrix multiply-accumulate: `widen` is SEW divided by the input element
++    // width (1, 2, 4 or 8). `vm == 0` does not mask: it selects the form that
++    // takes block scale factors from `v0`.
++    VMMACC_VV { widen: u32, vs2: u32, vs1: u32, vd: u32 },
++    VFMMACC_VV { widen: u32, vm: u32, vs2: u32, vs1: u32, vd: u32 },
++    // Integer inputs, floating-point accumulator, always scaled by `v0`.
++    VFIMMACC_VV { widen: u32, vs2: u32, vs1: u32, vd: u32 },
+ }
+ 
+ impl Instruction {
+@@ -903,6 +918,9 @@
+                 | Instruction::VLSSEG_V { .. }
+                 | Instruction::VLUXSEG_V { .. }
+                 | Instruction::VLOXSEG_V { .. }
++                // Matrix tile loads
++                | Instruction::VMTL_V { .. }
++                | Instruction::VMTTL_V { .. }
+         )
+     }
+ 
+@@ -970,6 +988,9 @@
+                 | Instruction::VSSSEG_V { .. }
+                 | Instruction::VSUXSEG_V { .. }
+                 | Instruction::VSOXSEG_V { .. }
++                // Matrix tile stores
++                | Instruction::VMTS_V { .. }
++                | Instruction::VMTTS_V { .. }
+         )
+     }
+ 
+@@ -1406,6 +1427,14 @@
+                 | Instruction::VLOXSEG_V { .. }
+                 | Instruction::VSUXSEG_V { .. }
+                 | Instruction::VSOXSEG_V { .. }
++                // Integrated matrix extension
++                | Instruction::VMTL_V { .. }
++                | Instruction::VMTTL_V { .. }
++                | Instruction::VMTS_V { .. }
++                | Instruction::VMTTS_V { .. }
++                | Instruction::VMMACC_VV { .. }
++                | Instruction::VFMMACC_VV { .. }
++                | Instruction::VFIMMACC_VV { .. }
+         )
+     }
+ 
+@@ -1658,6 +1687,9 @@
+                 | Instruction::FLTQ_D { .. }
+                 | Instruction::FLEQ_H { .. }
+                 | Instruction::FLTQ_H { .. }
++                // Matrix multiply-accumulate, floating-point accumulator
++                | Instruction::VFMMACC_VV { .. }
++                | Instruction::VFIMMACC_VV { .. }
+         )
+     }
+ 
+@@ -1905,6 +1937,8 @@
+                 | Instruction::VWSLL_VV { .. }
+                 | Instruction::VWSLL_VX { .. }
+                 | Instruction::VWSLL_VI { .. }
++                // Matrix multiply-accumulate, integer accumulator
++                | Instruction::VMMACC_VV { .. }
+         )
+     }
+ 
+@@ -1975,6 +2009,10 @@
+                 | Instruction::VWMACCSU_VV { .. }
+                 | Instruction::VWMACCSU_VX { .. }
+                 | Instruction::VWMACCUS_VX { .. }
++                // Matrix multiply-accumulate
++                | Instruction::VMMACC_VV { .. }
++                | Instruction::VFMMACC_VV { .. }
++                | Instruction::VFIMMACC_VV { .. }
+         )
+     }
+ 
+@@ -2001,6 +2039,9 @@
+     /// This function approximates bytes moved as `index_eew * vl`, which is
+     /// correct only when index EEW == data SEW. The true data bytes moved is
+     /// `data_sew * vl`, but `data_sew` is not available in this interface.
++    ///
++    /// Matrix tile loads/stores also move `data_sew * vl` and carry no element
++    /// width at all, so they return 0 here.
+     pub fn bytes_moved(&self, vlen_bytes: u16, vl: u32) -> u32 {
+         // Only count bytes for load/store instructions
+         if !self.load() && !self.store() {

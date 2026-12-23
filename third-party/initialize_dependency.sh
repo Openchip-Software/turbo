@@ -40,6 +40,9 @@ patch -p1 < 02.patch
 patch -p1 < 03.patch
 rm 01.patch 02.patch 03.patch
 
+# The integrated matrix extension (IME). Not upstream; kept in this repository.
+patch -p1 < ../riscv-isa-ime.patch
+
 echo "done!"
 echo ""
 echo "SUCCESS: riscv-isa crate is ready - now build as normal: cargo build -r"

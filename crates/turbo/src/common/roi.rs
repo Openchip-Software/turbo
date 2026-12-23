@@ -514,24 +514,23 @@ impl RoiInfo {
             self.branches += 1;
         }
 
-        // Float. These use `vl` rather than `elems` because no segment
-        // load/store is a float or FMA op, so the two are always equal here --
-        // keeping `vl` avoids implying a semantic that is never exercised.
+        // Float. `ops` is `vl` for everything but a matrix multiply-accumulate.
+        let ops = delta.ops;
         if class_flags & IC_FLOAT != 0 {
             self.float_instructions += 1;
-            self.float_elements += vl;
+            self.float_elements += ops;
 
             if class_flags & IC_FMA != 0 {
                 self.fmacc_instructions += 1;
-                self.fmacc_elements += vl;
+                self.fmacc_elements += ops;
                 // FMA counts 2x for float_ops
-                self.float_elements += vl;
+                self.float_elements += ops;
             }
         }
 
         if class_flags & IC_INT_FMA != 0 {
             // fma but integer, still count under FMA
-            self.fmacc_elements += vl;
+            self.fmacc_elements += ops;
         }
 
         // load bytes, instruction & element counts
@@ -927,6 +926,7 @@ mod instruction_mix_tests {
         let d = InsnDelta {
             flags: crate::common::IC_VECTOR,
             vl: 4,
+            ops: 4,
             elems: 4,
             inactive: 2,
             ..Default::default()

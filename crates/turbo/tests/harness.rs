@@ -213,6 +213,21 @@ pub fn skip_unless_execlog(test: &str) -> bool {
     ))
 }
 
+/// Whether `test` must skip, because the harness's QEMU does not run the
+/// integrated matrix extension (IME). Upstream QEMU has none, so this is opt-in:
+/// set `TURBO_TEST_IME=1` when `qemu_bin` runs with IME enabled (for the
+/// openchip IME SDK's QEMU, a wrapper that adds `x-zvvm=true` to `-cpu`). Same
+/// skip rules as [`skip_unless_fixture_cpu`].
+#[must_use]
+pub fn skip_unless_ime(test: &str) -> bool {
+    if std::env::var_os("TURBO_TEST_IME").is_some_and(|v| v != "0") {
+        return false;
+    }
+    skip(format!(
+        "{test}: needs a QEMU with the matrix extension; set TURBO_TEST_IME=1 if it has it"
+    ))
+}
+
 /// The `QemuRunner` the harness's runs get, built from [`env_config`].
 fn harness_runner() -> QemuRunner {
     QemuRunner::from(env_config().clone())

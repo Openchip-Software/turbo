@@ -55,6 +55,7 @@ mod asm_validation;
 mod cache_sim;
 mod cli;
 mod config_cmd;
+mod ime;
 mod intensity;
 mod jit;
 mod ld_library_path;

@@ -113,10 +113,11 @@ use vl_compute::{
 use std::sync::Mutex;
 use turbo_tracer_shared::bbt::{
     bbt_block, desc_size_byte, encode_block_desc_with_code, MemGroupKind, BBT_ADDR_BITS,
-    BBT_DESC_MASK_SLOT, BBT_MAX_BLOCK_ID,
+    BBT_DESC_SLOT_FLAGS, BBT_MAX_BLOCK_ID,
 };
+use turbo_tracer_shared::ime::{needs_vtype, tile_lines, VtypeFields};
 use turbo_tracer_shared::vmem::{
-    inactive_lanes, indexed_lines, mask_site, sew_bits_from_vtype, MaskSite, VecMemOp,
+    inactive_lanes, indexed_lines, mask_site, sew_bits_from_vtype, MaskSite, VecMemMode, VecMemOp,
 };
 
 // ---------------------------------------------------------------------------
@@ -305,6 +306,27 @@ fn read_base(per_vcpu_data: &VCPUArray<PerVCPUData>, vcpu_idx: VCPUIndex, reg: u
                  it touches are unknown"
             )
         })
+}
+
+/// Read the `vtype` CSR for the matrix instruction at `pc`.
+fn read_vtype_fields(data: &mut PerVCPUData, pc: u64) -> VtypeFields {
+    VtypeFields::from_vtype(data.read_vtype().unwrap_or_else(|| {
+        panic!(
+            "matrix instruction at PC {pc:#x}: could not read the vtype CSR, so the \
+             shape of its tile is unknown"
+        )
+    }))
+}
+
+/// Where the `vtype` of an instruction's `VTYPE` record is read, or `None` if
+/// it carries no such record: `Some(Some(rs2))` for a `vsetvl`, whose new
+/// `vtype` is in `x[rs2]`, and `Some(None)` for a matrix instruction, which
+/// runs under the current CSR value.
+fn vtype_source(insn: &qemu_plugin::Instruction) -> Option<Option<u8>> {
+    let word = u32::from_le_bytes(insn.data().get(..4)?.try_into().ok()?);
+    needs_vtype(word).then(|| {
+        (word & 0x7f == 0x57 && (word >> 12) & 0x7 == 0x7).then_some(((word >> 20) & 0x1f) as u8)
+    })
 }
 
 /// Read `v0` into `out`, for a masked memory op at `pc`.
@@ -586,13 +608,17 @@ const VL_BREAKING_CPU_PROPS: [&str; 2] = ["rvv_vl_half_avl", "rvv_vsetvl_x0_vill
 ///
 /// A property is only rejected when actually *enabled*: `-cpu max,rvv_vl_half_avl=false`
 /// is the default behaviour and is fine.
-fn audit_cpu_properties() {
+///
+/// Returns whether the CPU has the matrix extension (IME), which makes more
+/// `vtype` bits legal.
+fn audit_cpu_properties() -> bool {
     let Ok(cmdline) = std::fs::read("/proc/self/cmdline") else {
         // No procfs (unexpected on Linux, and QEMU-user only runs there). The
         // runtime oracle still covers this, so warn rather than abort.
         log::warn!("could not read /proc/self/cmdline; skipping -cpu property audit");
-        return;
+        return false;
     };
+    let mut ime = false;
     let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
     for (i, arg) in args.iter().enumerate() {
         if arg != b"-cpu" {
@@ -601,6 +627,7 @@ fn audit_cpu_properties() {
         let Some(spec) = args.get(i + 1).and_then(|a| std::str::from_utf8(a).ok()) else {
             continue;
         };
+        ime = turbo_tracer_shared::ime::cpu_spec_has_ime(spec);
         for prop in spec.split(',') {
             let (name, value) = prop.split_once('=').unwrap_or((prop, "true"));
             if !VL_BREAKING_CPU_PROPS.contains(&name.trim()) {
@@ -618,6 +645,7 @@ fn audit_cpu_properties() {
             );
         }
     }
+    ime
 }
 
 /// Detect a ROI R-type marker directly from the instruction encoding.
@@ -1358,6 +1386,8 @@ struct TurboTracePlugin {
     per_vcpu_data: Arc<VCPUArray<PerVCPUData>>,
     /// VLENB hardware parameter.
     vlenb: u16,
+    /// Whether QEMU's `-cpu` enables the matrix extension (IME).
+    ime: bool,
     /// Working directory for output files.
     workdir: PathBuf,
     /// Opaque per-run identifier (see [`turbo_tracer_shared::RunId`]), stamped
@@ -1519,6 +1549,7 @@ impl Default for TurboTracePlugin {
             scoreboard: Arc::new(OnceLock::new()),
             per_vcpu_data: Arc::new(VCPUArray::new()),
             vlenb: 0,
+            ime: false,
             workdir: PathBuf::from("."),
             run_id: None,
             debug_enabled: false,
@@ -1704,7 +1735,7 @@ impl Register for TurboTracePlugin {
 
         // Before anything else: refuse to run under a -cpu configuration whose
         // `vl` arithmetic the plugin cannot reproduce. See VL_BREAKING_CPU_PROPS.
-        audit_cpu_properties();
+        self.ime = audit_cpu_properties();
 
         // The computed-`vl` oracle is on by default: it is the gate that makes
         // computing `vl` instead of reading it safe, and it is near-free (one
@@ -2042,17 +2073,18 @@ impl TurboTracePlugin {
             debug_assert_eq!(got, size, "short instruction read at translate time");
             let size_byte = u8::try_from(size)
                 .ok()
-                .filter(|&b| b & BBT_DESC_MASK_SLOT == 0)
+                .filter(|&b| b & BBT_DESC_SLOT_FLAGS == 0)
                 .unwrap_or_else(|| {
                     panic!("instruction at block {start_pc:#x} is {size} bytes, too wide for the BBT dictionary's per-instruction size byte")
                 });
-            // Flag the slots that carry a `MASK` record. The flags are a pure
+            // Flag the slots that carry a `MASK` or `VTYPE` record. The flags are a pure
             // function of the instruction bytes (hashed into the block's
             // identity below) and of run-constant settings, so a re-used ID
             // always describes the same slots.
             insn_sizes.push(desc_size_byte(
                 size_byte,
                 self.mask_site_of(insn) != MaskSite::None,
+                vtype_source(insn).is_some(),
             ));
         }
         // Code in JIT memory: its name (the guest JIT's, else its mapping's)
@@ -2641,6 +2673,41 @@ impl HasCallbacks for TurboTracePlugin {
 
             let is_vector_set = TraceEncoder::is_vector_set_instruction(&disas);
 
+            // -- Matrix (IME) instructions and `vsetvl`: ship the runtime `vtype` --
+            // Registered before everything else this instruction does, so the
+            // record lands ahead of a `vsetvl`'s own `VL` record, i.e. inside
+            // the block's callback region. Its dictionary slot is flagged from
+            // the same `vtype_source`.
+            if let Some(source) = vtype_source(insn) {
+                let encoders_vtype = encoders_loop.clone();
+                let per_vcpu_data_vtype = per_vcpu_data_loop.clone();
+                insn.on_exec_flags(
+                    move |vcpu_idx| {
+                        // SAFETY: QEMU guarantees vcpu_idx callbacks run only on
+                        // that vCPU's thread.
+                        let Some(data) = (unsafe { per_vcpu_data_vtype.get_mut(vcpu_idx) }) else {
+                            return;
+                        };
+                        let fields = match source {
+                            None => read_vtype_fields(data, ipc),
+                            Some(rs2) => VtypeFields::from_vtype(
+                                data.read_gp_reg(rs2).unwrap_or_else(|| {
+                                    panic!(
+                                        "vsetvl at PC {ipc:#x}: could not read x{rs2}, so its \
+                                         `vtype` is unknown"
+                                    )
+                                }),
+                            ),
+                        };
+                        // SAFETY: as above.
+                        if let Some(encoder) = unsafe { encoders_vtype.get_mut(vcpu_idx) } {
+                            encoder.record_vtype(fields);
+                        }
+                    },
+                    qemu_plugin::sys::qemu_plugin_cb_flags::QEMU_PLUGIN_CB_R_REGS,
+                );
+            }
+
             // -- Vector configuration instructions (vsetvli, vsetivli, vsetvl) --
             // A `vsetvl*` always ends its TB (`do_vsetvl` -> `lookup_and_goto_ptr`,
             // `DISAS_NORETURN`), so `vl` never exists yet inside the same block and
@@ -2676,14 +2743,15 @@ impl HasCallbacks for TurboTracePlugin {
                 // come from -- from the instruction encoding, not from the
                 // disassembly text (see `vl_compute::decode_vsetvl`).
                 let bytes = insn.data();
-                let plan = decode_vsetvl(&bytes, self.vlenb as u64).unwrap_or_else(|| {
-                    panic!(
-                        "instruction at PC {ipc:#x} was classified as a vsetvl* from its \
+                let plan =
+                    decode_vsetvl(&bytes, self.vlenb as u64, self.ime).unwrap_or_else(|| {
+                        panic!(
+                            "instruction at PC {ipc:#x} was classified as a vsetvl* from its \
                          disassembly ({disas:?}) but its encoding {bytes:02x?} does not \
                          decode as one. The two classifiers must agree, or a `vl` value \
                          goes missing."
-                    )
-                });
+                        )
+                    });
                 // `SEW` for the immediate forms; `vsetvl` overrides it from the
                 // runtime `vtype` in its own callback below.
                 let static_sew = decode_vsetvl_static_sew(&bytes).unwrap_or(8);
@@ -2693,6 +2761,7 @@ impl HasCallbacks for TurboTracePlugin {
                 let encoders_vs = encoders_loop.clone();
                 let vset_pc = ipc;
                 let vlenb = self.vlenb as u64;
+                let ime = self.ime;
                 let verify = self.vl_verify;
 
                 match plan {
@@ -2801,7 +2870,7 @@ impl HasCallbacks for TurboTracePlugin {
                                     &encoders_vs,
                                     shadow,
                                     vcpu_idx,
-                                    compute_vl(vlmax_from_vtype(vlenb, vtype), avl),
+                                    compute_vl(vlmax_from_vtype(vlenb, vtype, ime), avl),
                                     sew_bits_from_vtype(vtype),
                                     form_idx,
                                 );
@@ -2978,7 +3047,8 @@ impl HasCallbacks for TurboTracePlugin {
                     }
                     // Indexed: the footprint is the index vector's contents, so
                     // it is expanded here, at the only point it exists, and the
-                    // resulting line set is emitted.
+                    // resulting line set is emitted. A matrix tile's shape is in
+                    // the runtime `vtype`, so it is expanded here as well.
                     MemGroupKind::Lines => {
                         let mask_off = mask_site == MaskSite::MemCapture;
                         insn.on_exec_flags(
@@ -3003,7 +3073,15 @@ impl HasCallbacks for TurboTracePlugin {
                                 // read consecutive registers until `vl` indices
                                 // are covered. Registers are grouped
                                 // consecutively, so `vs2 + k` is the k-th.
-                                let index_bytes = vl * u64::from(op.width_bits) / 8;
+                                let tile = match op.mode {
+                                    VecMemMode::Tile { transposing } => Some(transposing),
+                                    _ => None,
+                                };
+                                let index_bytes = if tile.is_some() {
+                                    0
+                                } else {
+                                    vl * u64::from(op.width_bits) / 8
+                                };
                                 let mut buf = std::mem::take(&mut data.index_buf);
                                 buf.clear();
                                 let mut vreg = op.vs2;
@@ -3029,15 +3107,37 @@ impl HasCallbacks for TurboTracePlugin {
                                     read_mask_into(data, mem_pc, &mut mask);
                                 }
                                 let mut lines = std::mem::take(&mut data.line_buf);
-                                let ok = indexed_lines(
-                                    base,
-                                    &buf,
-                                    op.width_bits,
-                                    seg_bytes,
-                                    vl,
-                                    op.masked.then_some(&mask[..]),
-                                    &mut lines,
-                                );
+                                let active = op.masked.then_some(&mask[..]);
+                                let ok = if let Some(transposing) = tile {
+                                    let ld = data.read_gp_reg(op.rs2).unwrap_or_else(|| {
+                                        panic!(
+                                            "matrix tile op at PC {mem_pc:#x}: could not read its \
+                                             leading dimension x{}",
+                                            op.rs2
+                                        )
+                                    });
+                                    tile_lines(
+                                        base,
+                                        ld as i64,
+                                        read_vtype_fields(data, mem_pc),
+                                        op.lambda_imm,
+                                        transposing,
+                                        vl,
+                                        active,
+                                        &mut lines,
+                                    );
+                                    true
+                                } else {
+                                    indexed_lines(
+                                        base,
+                                        &buf,
+                                        op.width_bits,
+                                        seg_bytes,
+                                        vl,
+                                        active,
+                                        &mut lines,
+                                    )
+                                };
                                 let index_len = buf.len();
                                 data.index_buf = buf;
                                 // Same v0 read as the expansion above: for a

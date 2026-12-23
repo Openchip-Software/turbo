@@ -64,10 +64,18 @@ fn vext_get_vlmax(vlenb: u64, vsew: u32, lmul: i32) -> u64 {
 /// Mirrors the `vill` block of `HELPER(vsetvl)` in order:
 /// fractional-LMUL-too-narrow, reserved `VLMUL` encoding, `SEW > ELEN`,
 /// `vediv != 0`, reserved `vtype` bits, and the incoming `vill` bit.
-pub fn vlmax_from_vtype(vlenb: u64, vtype: u64) -> Option<u64> {
+///
+/// `ime`: the CPU has the matrix extension, whose `vtype` fields (`lambda`,
+/// `altfmt*`, `bs`) are then legal. They do not affect `vl`.
+pub fn vlmax_from_vtype(vlenb: u64, vtype: u64, ime: bool) -> Option<u64> {
     let vlmul = (vtype & 0x7) as u32;
     let vsew = ((vtype >> 3) & 0x7) as u32;
     let sew = 8u64 << vsew;
+    let vtype = if ime {
+        vtype & !turbo_tracer_shared::ime::ime_vtype_bits(vsew)
+    } else {
+        vtype
+    };
     let ediv = (vtype >> 8) & 0x3;
     let vlen = vlenb << 3;
 
@@ -223,7 +231,7 @@ pub fn decode_vsetvl_static_sew(bytes: &[u8]) -> Option<u16> {
 /// deliberate: the operand fields are what the arithmetic needs, and the
 /// disassembly spells `vtype` as `e64,m1,ta,ma` (or as a bare hex immediate,
 /// depending on the binutils version), which is a bad thing to depend on.
-pub fn decode_vsetvl(bytes: &[u8], vlenb: u64) -> Option<VlPlan> {
+pub fn decode_vsetvl(bytes: &[u8], vlenb: u64, ime: bool) -> Option<VlPlan> {
     if bytes.len() < 4 {
         return None; // no compressed vsetvl* encoding exists
     }
@@ -240,7 +248,7 @@ pub fn decode_vsetvl(bytes: &[u8], vlenb: u64) -> Option<VlPlan> {
     if insn >> 31 == 0 {
         // vsetvli: zimm11 = insn[30:20] is the whole vtype.
         let vtype = ((insn >> 20) & 0x7ff) as u64;
-        let vlmax = vlmax_from_vtype(vlenb, vtype);
+        let vlmax = vlmax_from_vtype(vlenb, vtype, ime);
         return Some(match (rs1, rd) {
             // `rd == x0 && rs1 == x0`: keep vl, take AVL from the current vl.
             (0, 0) => VlPlan::Shadow { vlmax },
@@ -255,7 +263,7 @@ pub fn decode_vsetvl(bytes: &[u8], vlenb: u64) -> Option<VlPlan> {
         let vtype = ((insn >> 20) & 0x3ff) as u64;
         let uimm = ((insn >> 15) & 0x1f) as u64;
         return Some(VlPlan::Const(compute_vl(
-            vlmax_from_vtype(vlenb, vtype),
+            vlmax_from_vtype(vlenb, vtype, ime),
             uimm,
         )));
     }
